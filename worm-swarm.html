@@ -1,0 +1,1006 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Worm Swarm — ball-chain physics</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #14161a;
+    font-family: system-ui, "Segoe UI", Roboto, sans-serif; color: #dfe3ea; }
+  canvas { display: block; touch-action: none; cursor: crosshair; }
+  #hud { position: fixed; left: 14px; top: 14px; width: 262px; padding: 12px 14px 10px;
+    background: rgba(18, 20, 25, .74); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+    border: 1px solid rgba(255, 255, 255, .09); border-radius: 10px; font-size: 12px; line-height: 1.45;
+    user-select: none; }
+  #hud h1 { margin: 0 0 2px; font-size: 14px; font-weight: 650; letter-spacing: .02em; color: #fff; }
+  #hud p { margin: 0 0 10px; color: #9aa3b2; }
+  .row { display: grid; grid-template-columns: 62px 1fr 34px; align-items: center; gap: 8px; margin: 5px 0; }
+  .row output { text-align: right; font-variant-numeric: tabular-nums; color: #fff; }
+  input[type=range] { width: 100%; accent-color: #3fd9c0; margin: 0; }
+  .checks { display: grid; gap: 4px; margin: 9px 0 8px; }
+  .checks label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+  .checks input { accent-color: #3fd9c0; margin: 0; }
+  kbd { margin-left: auto; padding: 0 5px; border: 1px solid rgba(255, 255, 255, .18); border-radius: 4px;
+    font: 10px ui-monospace, Consolas, monospace; color: #9aa3b2; }
+  button { width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid rgba(255, 255, 255, .14);
+    background: rgba(255, 255, 255, .06); color: #e8ecf2; font: inherit; cursor: pointer; }
+  button:hover { background: rgba(255, 255, 255, .12); }
+  #stats { margin-top: 9px; padding-top: 8px; border-top: 1px solid rgba(255, 255, 255, .08);
+    font: 11px ui-monospace, Consolas, monospace; color: #8f98a8; white-space: pre-line; }
+  #fail { position: fixed; inset: 0; display: none; place-items: center; text-align: center; padding: 24px;
+    color: #c9cfda; font-size: 14px; }
+</style>
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="hud">
+  <h1>Worm Swarm</h1>
+  <p>Click anywhere to call the swarm. Drag to orbit, right-drag to pan, scroll to zoom.</p>
+  <div class="row"><span>Worms</span><input id="count" type="range" min="1" max="400" value="140"><output id="countOut">140</output></div>
+  <div class="row"><span>Speed</span><input id="speed" type="range" min="0.5" max="6" step="0.1" value="3"><output id="speedOut">3.0</output></div>
+  <div class="checks">
+    <label><input id="skel" type="checkbox"> Show ball chain <kbd>B</kbd></label>
+    <label><input id="vox" type="checkbox"> Show collision voxels <kbd>V</kbd></label>
+    <label><input id="pause" type="checkbox"> Pause <kbd>Space</kbd></label>
+  </div>
+  <button id="reset">Drop the swarm again (R)</button>
+  <div id="stats"></div>
+</div>
+<div id="fail">Could not load three.js from the CDN.<br>This page needs an internet connection the first time it is opened.</div>
+
+<script>
+  // If the module below never starts (offline / CDN blocked), say so instead of a blank page.
+  setTimeout(function () { if (!window.__wormsReady) document.getElementById('fail').style.display = 'grid'; }, 8000);
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+
+/* ============================================================================
+   CONSTANTS
+   A worm is a chain of N collidable balls. Balls are point masses: they have
+   no rotational degree of freedom, so nothing can spin about the worm's axis.
+   The voxel size equals one ball diameter, so "worm size + 1 in every
+   direction" is exactly the ball's voxel plus its 26 neighbours.
+   ========================================================================== */
+const R = 0.12;              // ball radius
+const DIAM = 2 * R;          // ball diameter == voxel edge
+const LINK = 0.19;           // rest distance between neighbouring balls
+const VOX = DIAM, INV_VOX = 1 / VOX;
+const N = 16;                // balls per worm
+const MAX_WORMS = 400;
+const MAX_BALLS = MAX_WORMS * N;
+const MARGIN = 0.025;        // contact detection margin (no push inside the margin)
+const RM = R + MARGIN;
+const CONTACT2 = (DIAM * 1.08) * (DIAM * 1.08);
+const BEND_REST = 2 * LINK, BEND_MIN = 1.6 * LINK;
+const FIXED_DT = 1 / 60;
+
+const P = {
+  gravity: 25, substeps: 5, speed: 3,
+  aDrive: 90,      // max crawl acceleration along the body axis
+  aFric: 50,       // max sideways friction deceleration
+  aSteer: 45,      // head steering while the head is lifted
+  adhesion: 14,    // pull toward a static surface while touching it (lets worms hug walls)
+  wormGrip: 0.5,   // traction on other worms relative to traction on solid ground
+  bendK: 0.05,     // soft straightening stiffness
+  wiggle: 0.22,    // lateral undulation, fraction of crawl speed
+  arrive: 2.6, spread: 0.35, maxVel: 18,
+};
+
+/* ============================================================================
+   STATE
+   ========================================================================== */
+const px = new Float32Array(MAX_BALLS), py = new Float32Array(MAX_BALLS), pz = new Float32Array(MAX_BALLS);
+const ox = new Float32Array(MAX_BALLS), oy = new Float32Array(MAX_BALLS), oz = new Float32Array(MAX_BALLS);
+const vx = new Float32Array(MAX_BALLS), vy = new Float32Array(MAX_BALLS), vz = new Float32Array(MAX_BALLS);
+// contacts gathered during a substep
+const cnx = new Float32Array(MAX_BALLS), cny = new Float32Array(MAX_BALLS), cnz = new Float32Array(MAX_BALLS); // ball-ball normals
+const snx = new Float32Array(MAX_BALLS), sny = new Float32Array(MAX_BALLS), snz = new Float32Array(MAX_BALLS); // static normals
+const cdep = new Float32Array(MAX_BALLS);
+const cpart = new Int32Array(MAX_BALLS);
+const chas = new Uint8Array(MAX_BALLS);       // bit0: touching a ball, bit1: touching a static
+// voxel coordinates of each ball
+const cix = new Int32Array(MAX_BALLS), ciy = new Int32Array(MAX_BALLS), ciz = new Int32Array(MAX_BALLS);
+const bh = new Int32Array(MAX_BALLS);
+// per worm
+const wOffX = new Float32Array(MAX_WORMS), wOffZ = new Float32Array(MAX_WORMS);
+const wTheta = new Float32Array(MAX_WORMS), wSpeed = new Float32Array(MAX_WORMS);
+const wPhase = new Float32Array(MAX_WORMS), wSide = new Float32Array(MAX_WORMS);
+const refU = new Float32Array(MAX_WORMS * 3);  // twist-free skin frame carried from frame to frame
+
+let nw = 0, nb = 0, simTime = 0;
+let statPairs = 0, statContacts = 0, statMs = 0;
+const target = new THREE.Vector3(0.6, 0.7, 0.9);
+const statics = [];
+
+/* ============================================================================
+   VOXEL HASH GRID  (cell = one ball diameter)
+   Each ball is filed under its voxel. A ball only ever looks in its own voxel
+   and the 26 around it, so a worm's collision work is confined to the voxel
+   pattern it occupies, grown by one voxel in every direction.
+   ========================================================================== */
+const TABLE = 16384, TMASK = TABLE - 1;
+const cellStart = new Int32Array(TABLE + 1);
+const cellEntries = new Int32Array(MAX_BALLS);
+
+function hashCell(ix, iy, iz) {
+  return (Math.imul(ix, 92837111) ^ Math.imul(iy, 689287499) ^ Math.imul(iz, 283923481)) & TMASK;
+}
+
+function buildGrid() {
+  cellStart.fill(0);
+  for (let i = 0; i < nb; i++) {
+    const ix = Math.floor(px[i] * INV_VOX), iy = Math.floor(py[i] * INV_VOX), iz = Math.floor(pz[i] * INV_VOX);
+    cix[i] = ix; ciy[i] = iy; ciz[i] = iz;
+    const h = hashCell(ix, iy, iz);
+    bh[i] = h; cellStart[h]++;
+  }
+  let s = 0;
+  for (let h = 0; h < TABLE; h++) { s += cellStart[h]; cellStart[h] = s; }
+  cellStart[TABLE] = s;
+  for (let i = 0; i < nb; i++) cellEntries[--cellStart[bh[i]]] = i;
+}
+
+/* ============================================================================
+   CONSTRAINTS (position based dynamics)
+   ========================================================================== */
+function solveLinks() {
+  for (let w = 0; w < nw; w++) {
+    const b = w * N;
+    for (let k = 0; k < N - 1; k++) {
+      const i = b + k, j = i + 1;
+      const dx = px[j] - px[i], dy = py[j] - py[i], dz = pz[j] - pz[i];
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (d < 1e-7) continue;
+      const c = 0.5 * (d - LINK) / d;
+      px[i] += dx * c; py[i] += dy * c; pz[i] += dz * c;
+      px[j] -= dx * c; py[j] -= dy * c; pz[j] -= dz * c;
+    }
+  }
+}
+
+function solveBend() {
+  const k = P.bendK;
+  for (let w = 0; w < nw; w++) {
+    const b = w * N;
+    for (let q = 0; q < N - 2; q++) {
+      const i = b + q, j = i + 2;
+      const dx = px[j] - px[i], dy = py[j] - py[i], dz = pz[j] - pz[i];
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (d < 1e-7 || d >= BEND_REST) continue;
+      // hard limit on how sharply the body may fold, soft pull back toward straight
+      const c = d < BEND_MIN ? 0.5 * (d - BEND_MIN) / d : 0.5 * k * (d - BEND_REST) / d;
+      px[i] += dx * c; py[i] += dy * c; pz[i] += dz * c;
+      px[j] -= dx * c; py[j] -= dy * c; pz[j] -= dz * c;
+    }
+  }
+}
+
+// Half of the 3x3x3 neighbourhood: the ball's own voxel plus the 13 "forward" ones. Every pair of
+// adjacent voxels is then visited exactly once, from one side.
+const NBR = [];
+for (let dz = -1; dz <= 1; dz++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+  if (dz > 0 || (dz === 0 && (dy > 0 || (dy === 0 && dx >= 0)))) NBR.push(dx + 1, dy + 1, dz + 1);
+}
+const NBR_OFF = new Uint8Array(NBR), NBR_N = NBR.length / 3;
+const hxs = new Int32Array(3), hys = new Int32Array(3), hzs = new Int32Array(3);
+
+function solveBallBall() {
+  let tests = 0;
+  for (let i = 0; i < nb; i++) {
+    const wi = (i / N) | 0;
+    const ix = cix[i], iy = ciy[i], iz = ciz[i];
+    for (let q = 0; q < 3; q++) {
+      hxs[q] = Math.imul(ix + q - 1, 92837111); hys[q] = Math.imul(iy + q - 1, 689287499); hzs[q] = Math.imul(iz + q - 1, 283923481);
+    }
+    for (let c = 0; c < NBR_N; c++) {
+      const h = (hxs[NBR_OFF[c * 3]] ^ hys[NBR_OFF[c * 3 + 1]] ^ hzs[NBR_OFF[c * 3 + 2]]) & TMASK;
+      const own = NBR_OFF[c * 3] === 1 && NBR_OFF[c * 3 + 1] === 1 && NBR_OFF[c * 3 + 2] === 1;
+      for (let e = cellStart[h], end = cellStart[h + 1]; e < end; e++) {
+        const j = cellEntries[e];
+        if (own ? j <= i : j === i) continue;
+        const gap = j > i ? j - i : i - j;
+        if (gap <= 2 && ((j / N) | 0) === wi) continue;       // neighbours on the same chain overlap by design
+        tests++;
+        const ddx = px[i] - px[j], ddy = py[i] - py[j], ddz = pz[i] - pz[j];
+        const d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+        if (d2 >= CONTACT2 || d2 < 1e-12) continue;
+        const d = Math.sqrt(d2), nx = ddx / d, ny = ddy / d, nz = ddz / d;
+        const pen = DIAM - d;
+        if (pen > 0) {
+          const c = pen * 0.5;
+          px[i] += nx * c; py[i] += ny * c; pz[i] += nz * c;
+          px[j] -= nx * c; py[j] -= ny * c; pz[j] -= nz * c;
+        }
+        cnx[i] += nx; cny[i] += ny; cnz[i] += nz;
+        cnx[j] -= nx; cny[j] -= ny; cnz[j] -= nz;
+        if (pen > cdep[i]) { cdep[i] = pen; cpart[i] = j; }
+        if (pen > cdep[j]) { cdep[j] = pen; cpart[j] = i; }
+        chas[i] |= 1; chas[j] |= 1;
+      }
+    }
+  }
+  statPairs += tests;
+}
+
+function solveStatics() {
+  const ns = statics.length;
+  for (let w = 0; w < nw; w++) {
+    const b = w * N, e = b + N;
+    // worm bounds, grown by one voxel
+    let mnx = Infinity, mny = Infinity, mnz = Infinity, mxx = -Infinity, mxy = -Infinity, mxz = -Infinity;
+    for (let i = b; i < e; i++) {
+      const x = px[i], y = py[i], z = pz[i];
+      if (x < mnx) mnx = x; if (x > mxx) mxx = x;
+      if (y < mny) mny = y; if (y > mxy) mxy = y;
+      if (z < mnz) mnz = z; if (z > mxz) mxz = z;
+    }
+    // ground plane y = 0
+    if (mny < RM) {
+      for (let i = b; i < e; i++) {
+        if (py[i] < RM) { sny[i] += 1; chas[i] |= 2; if (py[i] < R) py[i] = R; }
+      }
+    }
+    mnx -= VOX; mny -= VOX; mnz -= VOX; mxx += VOX; mxy += VOX; mxz += VOX;
+    for (let si = 0; si < ns; si++) {
+      const s = statics[si];
+      if (mxx < s.minx || mnx > s.maxx || mxy < s.miny || mny > s.maxy || mxz < s.minz || mnz > s.maxz) continue;
+      for (let i = b; i < e; i++) {
+        const dx = px[i] - s.cx, dy = py[i] - s.cy, dz = pz[i] - s.cz;
+        let nx, ny, nz, dist;
+        if (s.type === 0) {                                   // oriented box
+          const qx = dx * s.axx + dy * s.axy + dz * s.axz;
+          const qy = dx * s.ayx + dy * s.ayy + dz * s.ayz;
+          const qz = dx * s.azx + dy * s.azy + dz * s.azz;
+          const ex = Math.abs(qx) - s.hx, ey = Math.abs(qy) - s.hy, ez = Math.abs(qz) - s.hz;
+          if (ex > RM || ey > RM || ez > RM) continue;
+          let lx = 0, ly = 0, lz = 0;
+          if (ex <= 0 && ey <= 0 && ez <= 0) {
+            if (ex >= ey && ex >= ez) { lx = qx < 0 ? -1 : 1; dist = ex; }
+            else if (ey >= ez) { ly = qy < 0 ? -1 : 1; dist = ey; }
+            else { lz = qz < 0 ? -1 : 1; dist = ez; }
+          } else {
+            const ax = ex > 0 ? ex : 0, ay = ey > 0 ? ey : 0, az = ez > 0 ? ez : 0;
+            dist = Math.sqrt(ax * ax + ay * ay + az * az);
+            if (dist >= RM) continue;
+            lx = (qx < 0 ? -ax : ax) / dist; ly = (qy < 0 ? -ay : ay) / dist; lz = (qz < 0 ? -az : az) / dist;
+          }
+          nx = lx * s.axx + ly * s.ayx + lz * s.azx;
+          ny = lx * s.axy + ly * s.ayy + lz * s.azy;
+          nz = lx * s.axz + ly * s.ayz + lz * s.azz;
+        } else if (s.type === 1) {                            // sphere
+          const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          dist = d - s.r;
+          if (dist >= RM || d < 1e-6) continue;
+          nx = dx / d; ny = dy / d; nz = dz / d;
+        } else {                                              // upright cylinder
+          const rr = Math.sqrt(dx * dx + dz * dz), irr = rr > 1e-6 ? 1 / rr : 0;
+          const er = rr - s.r, ey = Math.abs(dy) - s.hh;
+          if (er > RM || ey > RM) continue;
+          if (er <= 0 && ey <= 0) {
+            if (er > ey) { nx = dx * irr; ny = 0; nz = dz * irr; dist = er; }
+            else { nx = 0; ny = dy < 0 ? -1 : 1; nz = 0; dist = ey; }
+          } else {
+            const cr = er > 0 ? er : 0, cy = ey > 0 ? ey : 0;
+            dist = Math.sqrt(cr * cr + cy * cy);
+            if (dist >= RM) continue;
+            nx = dx * irr * cr / dist; nz = dz * irr * cr / dist; ny = (dy < 0 ? -cy : cy) / dist;
+          }
+        }
+        snx[i] += nx; sny[i] += ny; snz[i] += nz; chas[i] |= 2;
+        if (dist < R) { const c = R - dist; px[i] += nx * c; py[i] += ny * c; pz[i] += nz * c; }
+      }
+    }
+  }
+}
+
+/* ============================================================================
+   LOCOMOTION
+   Balls that touch something get traction: they crawl along the body axis
+   (toward the next ball nearer the head) and resist sliding sideways. The head
+   steers toward the target and, when it meets an obstacle head-on, turns its
+   crawl direction up the obstacle's surface. Traction on another worm pushes
+   that worm back by the same amount.
+   ========================================================================== */
+const COS_TURN = Math.cos(1.15), SIN_TURN = Math.sin(1.15);
+
+function drive(h) {
+  const aDrive = P.aDrive * h, aFric = P.aFric * h, aSteer = P.aSteer * h, adh = P.adhesion * h;
+  for (let w = 0; w < nw; w++) {
+    const b = w * N;
+    // ---- where does this worm want to go?
+    let tx = target.x + wOffX[w] - px[b], tz = target.z + wOffZ[w] - pz[b];
+    const ty = target.y - py[b];
+    const dH = Math.sqrt(tx * tx + tz * tz), d3 = Math.sqrt(dH * dH + ty * ty);
+    if (dH > 1e-5) { tx /= dH; tz /= dH; } else { tx = 1; tz = 0; }
+    let near = 1 - d3 / P.arrive; if (near < 0) near = 0;
+    const th = wTheta[w];
+    let dx = tx * (1 - 0.9 * near) + Math.cos(th) * (0.12 + 0.88 * near);
+    let dz = tz * (1 - 0.9 * near) + Math.sin(th) * (0.12 + 0.88 * near);
+    let dl = Math.sqrt(dx * dx + dz * dz);
+    if (dl > 1e-5) { dx /= dl; dz /= dl; } else { dx = tx; dz = tz; }
+    // a worm cannot reverse through its own neck: limit the turn relative to its heading
+    let gx = px[b] - px[b + 2], gz = pz[b] - pz[b + 2];
+    const gl = Math.sqrt(gx * gx + gz * gz);
+    if (gl > 0.2) {
+      gx /= gl; gz /= gl;
+      if (gx * dx + gz * dz < COS_TURN) {
+        const cr = gx * dz - gz * dx;
+        const sg = Math.abs(cr) < 1e-3 ? wSide[w] : (cr > 0 ? 1 : -1);
+        dx = gx * COS_TURN - gz * SIN_TURN * sg;
+        dz = gx * SIN_TURN * sg + gz * COS_TURN;
+      }
+    }
+    const spd = P.speed * wSpeed[w] * (1 - 0.55 * near);
+    const wig = P.wiggle * spd;
+    const wt = simTime * 9 * wSpeed[w] + wPhase[w];
+    const neck = chas[b + 1] | chas[b + 2] | chas[b + 3];
+
+    for (let k = 0; k < N; k++) {
+      const i = b + k, c = chas[i];
+      if (!c) {
+        if (k === 0 && neck) {                 // lifted head: steer it through the air
+          let ex = dx * spd - vx[i], ez = dz * spd - vz[i];
+          const el = Math.sqrt(ex * ex + ez * ez);
+          if (el > aSteer) { ex *= aSteer / el; ez *= aSteer / el; }
+          vx[i] += ex; vz[i] += ez;
+        }
+        continue;
+      }
+      let nx, ny, nz, part = -1;
+      if (c & 2) { nx = snx[i]; ny = sny[i]; nz = snz[i]; }
+      else { nx = cnx[i]; ny = cny[i]; nz = cnz[i]; part = cpart[i]; }
+      const nl = Math.sqrt(nx * nx + ny * ny + nz * nz);
+      const hasN = nl > 0.25;
+      if (hasN) { nx /= nl; ny /= nl; nz /= nl; } else { nx = ny = nz = 0; }
+
+      // ---- crawl axis
+      let ax, ay, az;
+      if (k === 0) {
+        ax = dx; ay = 0; az = dz;
+        if (hasN) {
+          const dn = ax * nx + az * nz;
+          ax -= nx * dn; ay -= ny * dn; az -= nz * dn;
+          if (dn < -0.3) {                     // obstacle straight ahead: go up its surface
+            const cl = -dn * 2;
+            ax -= nx * ny * cl; ay += (1 - ny * ny) * cl; az -= nz * ny * cl;
+          }
+        }
+      } else {
+        const a = i - 1, f = k < N - 1 ? i + 1 : i;
+        ax = px[a] - px[f]; ay = py[a] - py[f]; az = pz[a] - pz[f];
+        if (hasN) { const dn = ax * nx + ay * ny + az * nz; ax -= nx * dn; ay -= ny * dn; az -= nz * dn; }
+      }
+      const al = Math.sqrt(ax * ax + ay * ay + az * az);
+      if (al < 1e-4) continue;
+      ax /= al; ay /= al; az /= al;
+
+      // ---- wanted surface velocity: forward crawl plus a travelling sideways wave
+      let ux = ax * spd, uy = ay * spd, uz = az * spd;
+      if (hasN && k > 0) {
+        const sw = wig * Math.sin(wt - k * 0.8);
+        ux += (ny * az - nz * ay) * sw; uy += (nz * ax - nx * az) * sw; uz += (nx * ay - ny * ax) * sw;
+      }
+      let rvx = vx[i], rvy = vy[i], rvz = vz[i];
+      if (part >= 0) { rvx -= vx[part]; rvy -= vy[part]; rvz -= vz[part]; }
+      let ex = ux - rvx, ey = uy - rvy, ez = uz - rvz;
+      if (hasN) { const en = ex * nx + ey * ny + ez * nz; ex -= nx * en; ey -= ny * en; ez -= nz * en; }
+      // ---- anisotropic grip: strong drive along the axis, friction across it
+      const grip = part >= 0 ? P.wormGrip : 1;
+      const ma = aDrive * grip, mf = aFric * grip;
+      let ea = ex * ax + ey * ay + ez * az;
+      const lx = ex - ax * ea, ly = ey - ay * ea, lz = ez - az * ea;
+      if (ea > ma) ea = ma; else if (ea < -ma) ea = -ma;
+      const ll = Math.sqrt(lx * lx + ly * ly + lz * lz);
+      const fs = ll > mf ? mf / ll : 1;
+      const dvx = ax * ea + lx * fs, dvy = ay * ea + ly * fs, dvz = az * ea + lz * fs;
+      if (part >= 0) {
+        vx[i] += dvx * 0.5; vy[i] += dvy * 0.5; vz[i] += dvz * 0.5;
+        vx[part] -= dvx * 0.5; vy[part] -= dvy * 0.5; vz[part] -= dvz * 0.5;
+      } else {
+        vx[i] += dvx - nx * adh; vy[i] += dvy - ny * adh; vz[i] += dvz - nz * adh;
+      }
+    }
+  }
+}
+
+function substep(h) {
+  const g = P.gravity * h;
+  for (let i = 0; i < nb; i++) {
+    vy[i] -= g;
+    ox[i] = px[i]; oy[i] = py[i]; oz[i] = pz[i];
+    px[i] += vx[i] * h; py[i] += vy[i] * h; pz[i] += vz[i] * h;
+  }
+  buildGrid();
+  cnx.fill(0, 0, nb); cny.fill(0, 0, nb); cnz.fill(0, 0, nb);
+  snx.fill(0, 0, nb); sny.fill(0, 0, nb); snz.fill(0, 0, nb);
+  cdep.fill(-1, 0, nb); cpart.fill(-1, 0, nb); chas.fill(0, 0, nb);
+
+  solveLinks();
+  solveBend();
+  solveBallBall();
+  solveLinks();
+  solveStatics();
+
+  const ih = 1 / h;
+  for (let i = 0; i < nb; i++) {
+    vx[i] = (px[i] - ox[i]) * ih; vy[i] = (py[i] - oy[i]) * ih; vz[i] = (pz[i] - oz[i]) * ih;
+  }
+  drive(h);
+  const mv = P.maxVel, mv2 = mv * mv;
+  for (let i = 0; i < nb; i++) {
+    const s2 = vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i];
+    if (s2 > mv2) { const s = mv / Math.sqrt(s2); vx[i] *= s; vy[i] *= s; vz[i] *= s; }
+  }
+}
+
+function step(dt) {
+  const t0 = performance.now();
+  for (let w = 0; w < nw; w++) wTheta[w] += (Math.random() - 0.5) * 0.5;
+  statPairs = 0;
+  const h = dt / P.substeps;
+  for (let s = 0; s < P.substeps; s++) substep(h);
+  simTime += dt;
+  let c = 0; for (let i = 0; i < nb; i++) if (chas[i]) c++;
+  statContacts = c;
+  statPairs = Math.round(statPairs / P.substeps);
+  statMs += (performance.now() - t0 - statMs) * 0.1;
+}
+
+/* ============================================================================
+   SPAWNING
+   ========================================================================== */
+function placeWorm(w, slot, cx, cy, cz) {
+  const layer = (slot / 10) | 0, col = slot % 10;
+  const len = (N - 1) * LINK, flip = (col & 1) ? -1 : 1;
+  const side = (col - 4.5) * 0.31, y = cy + layer * 0.3;
+  const b = w * N;
+  for (let k = 0; k < N; k++) {
+    const a = (k * LINK - len / 2) * flip, i = b + k;
+    const jx = (Math.random() - 0.5) * 0.01, jz = (Math.random() - 0.5) * 0.01;
+    if (layer & 1) { px[i] = cx + side + jx; pz[i] = cz + a + jz; }
+    else { px[i] = cx + a + jx; pz[i] = cz + side + jz; }
+    py[i] = y;
+    vx[i] = vy[i] = vz[i] = 0;
+  }
+  wTheta[w] = Math.random() * Math.PI * 2;
+  wSpeed[w] = 0.75 + Math.random() * 0.5;
+  wPhase[w] = Math.random() * Math.PI * 2;
+  wSide[w] = Math.random() < 0.5 ? -1 : 1;
+  refU[w * 3] = 0; refU[w * 3 + 1] = 1; refU[w * 3 + 2] = 0;
+  scatterGoal(w);
+}
+
+function scatterGoal(w) {
+  const a = Math.random() * Math.PI * 2, r = Math.sqrt(Math.random()) * P.spread;
+  wOffX[w] = Math.cos(a) * r; wOffZ[w] = Math.sin(a) * r;
+}
+
+function setCount(n, respawnAll) {
+  n = Math.max(1, Math.min(MAX_WORMS, n | 0));
+  const from = respawnAll ? 0 : Math.min(nw, n);
+  for (let w = from; w < n; w++) placeWorm(w, w - from, target.x, target.y + 2.2, target.z);
+  nw = n; nb = n * N;
+  P.arrive = 1.2 + Math.sqrt(n) * 0.12;
+  applyDrawRanges();
+}
+
+/* ============================================================================
+   RENDERER / SCENE
+   ========================================================================== */
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x1b1e24, 38, 95);
+{
+  const c = document.createElement('canvas'); c.width = 4; c.height = 256;
+  const g = c.getContext('2d'), grad = g.createLinearGradient(0, 0, 0, 256);
+  grad.addColorStop(0, '#343a46'); grad.addColorStop(0.55, '#1f232a'); grad.addColorStop(1, '#121418');
+  g.fillStyle = grad; g.fillRect(0, 0, 4, 256);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace;
+  scene.background = t;
+}
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+
+const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 300);
+camera.position.set(11.5, 8.5, 14.5);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 0.6, 0.5);
+controls.enableDamping = true; controls.dampingFactor = 0.08;
+controls.maxPolarAngle = Math.PI * 0.495;
+controls.minDistance = 1.5; controls.maxDistance = 60;
+
+scene.add(new THREE.HemisphereLight(0xcfd8ff, 0x2a2622, 0.55));
+const sun = new THREE.DirectionalLight(0xfff1dd, 2.6);
+sun.position.set(9, 18, 7);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -20; sun.shadow.camera.right = 20;
+sun.shadow.camera.top = 20; sun.shadow.camera.bottom = -20;
+sun.shadow.camera.near = 1; sun.shadow.camera.far = 50;
+sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.025;
+scene.add(sun);
+const rim = new THREE.DirectionalLight(0x8fb4ff, 0.7);
+rim.position.set(-10, 6, -12);
+scene.add(rim);
+
+/* ---- grid texture shared by the floor and the boxes (one tile = 4 world units) */
+function makeGridTexture() {
+  const c = document.createElement('canvas'); c.width = c.height = 512;
+  const g = c.getContext('2d');
+  g.fillStyle = '#b4b9c1'; g.fillRect(0, 0, 512, 512);
+  g.strokeStyle = 'rgba(255,255,255,0.45)'; g.lineWidth = 2;
+  for (let i = 1; i < 4; i++) {
+    g.beginPath(); g.moveTo(i * 128, 0); g.lineTo(i * 128, 512); g.stroke();
+    g.beginPath(); g.moveTo(0, i * 128); g.lineTo(512, i * 128); g.stroke();
+  }
+  g.strokeStyle = 'rgba(255,255,255,0.95)'; g.lineWidth = 8;
+  g.strokeRect(0, 0, 512, 512);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return t;
+}
+const gridTex = makeGridTexture();
+
+const clickable = [];
+{
+  const tex = gridTex.clone(); tex.repeat.set(60, 60); tex.needsUpdate = true;
+  const floor = new THREE.Mesh(
+    new THREE.PlaneGeometry(240, 240),
+    new THREE.MeshStandardMaterial({ map: tex, color: 0x9ea4ad, roughness: 0.9, metalness: 0, envMapIntensity: 0.35 }));
+  floor.rotation.x = -Math.PI / 2;
+  floor.receiveShadow = true;
+  scene.add(floor); clickable.push(floor);
+}
+
+const solidMat = (color) => new THREE.MeshStandardMaterial({ map: gridTex, color, roughness: 0.72, metalness: 0.02, envMapIntensity: 0.5 });
+const plainMat = (color) => new THREE.MeshStandardMaterial({ color, roughness: 0.55, metalness: 0.05, envMapIntensity: 0.6 });
+
+function finishStatic(mesh, s) {
+  mesh.castShadow = mesh.receiveShadow = true;
+  scene.add(mesh); clickable.push(mesh);
+  mesh.updateMatrixWorld(true);
+  const bb = new THREE.Box3().setFromObject(mesh);
+  s.minx = bb.min.x; s.miny = bb.min.y; s.minz = bb.min.z;
+  s.maxx = bb.max.x; s.maxy = bb.max.y; s.maxz = bb.max.z;
+  statics.push(s);
+}
+
+function addBox(cx, cy, cz, sx, sy, sz, rotY = 0, rotZ = 0, color = 0xd9dee6) {
+  const geo = new THREE.BoxGeometry(sx, sy, sz);
+  // scale UVs so the grid keeps its world size on every face
+  const uv = geo.attributes.uv, dims = [[sz, sy], [sz, sy], [sx, sz], [sx, sz], [sx, sy], [sx, sy]];
+  for (let f = 0; f < 6; f++) for (let v = 0; v < 4; v++) {
+    const i = f * 4 + v;
+    uv.setXY(i, uv.getX(i) * dims[f][0] / 4, uv.getY(i) * dims[f][1] / 4);
+  }
+  const mesh = new THREE.Mesh(geo, solidMat(color));
+  mesh.position.set(cx, cy, cz);
+  mesh.rotation.set(0, rotY, rotZ);
+  mesh.updateMatrixWorld(true);
+  const e = mesh.matrixWorld.elements;
+  finishStatic(mesh, {
+    type: 0, cx, cy, cz, hx: sx / 2, hy: sy / 2, hz: sz / 2,
+    axx: e[0], axy: e[1], axz: e[2], ayx: e[4], ayy: e[5], ayz: e[6], azx: e[8], azy: e[9], azz: e[10],
+  });
+}
+function addSphere(cx, cy, cz, r, color = 0xc9d2e0) {
+  const mesh = new THREE.Mesh(new THREE.SphereGeometry(r, 64, 40), plainMat(color));
+  mesh.position.set(cx, cy, cz);
+  finishStatic(mesh, { type: 1, cx, cy, cz, r });
+}
+function addCylinder(cx, cz, r, h, color = 0xc9d2e0) {
+  const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, h, 64), plainMat(color));
+  mesh.position.set(cx, h / 2, cz);
+  finishStatic(mesh, { type: 2, cx, cy: h / 2, cz, r, hh: h / 2 });
+}
+
+// ---- the playground
+addBox(0, 0.35, 0, 10, 0.7, 7, 0, 0, 0xcdd3dc);                 // low table
+addBox(-2.6, 1.3, -1.3, 2, 1.2, 2, 0, 0, 0xe3e7ee);             // crate on the table
+addBox(2.7, 1.0, 1.4, 1.4, 0.6, 1.4, 0.5, 0, 0xe3e7ee);         // small rotated crate
+addBox(6.69, 0.056, 1.2, 3.8, 0.6, 2.6, 0, -0.197, 0xbfc6d1);   // ramp up to the table
+addBox(-9, 1.5, -5, 2.4, 3, 2.4, 0.3, 0, 0xd9dee6);             // tall block
+addBox(6.5, 0.25, -7.5, 1.4, 0.5, 3, 0, 0, 0xd9dee6);           // stairs
+addBox(7.9, 0.5, -7.5, 1.4, 1.0, 3, 0, 0, 0xd9dee6);
+addBox(9.3, 0.75, -7.5, 1.4, 1.5, 3, 0, 0, 0xd9dee6);
+addBox(1.5, 0.2, 8.2, 6, 0.4, 0.5, -0.25, 0, 0xe3e7ee);         // kerb
+addSphere(-7, 0.6, 6.5, 1.7);
+addCylinder(-1.5, -8, 1.4, 1.2);
+
+/* ============================================================================
+   WORM SKIN  — one merged tube mesh, rebuilt every frame from the ball chain.
+   The cross-section frame is parallel-transported along the body and carried
+   over from the previous frame, so the skin never twists about its axis.
+   ========================================================================== */
+const RS = 10;                                   // radial segments
+const ringS = [-R, -0.78 * R, -0.45 * R];        // distance along the body of every ring
+for (let j = 0; j <= (N - 1) * 2; j++) ringS.push(j * LINK / 2);
+const BODY_LEN = (N - 1) * LINK;
+ringS.push(BODY_LEN + 0.55 * R, BODY_LEN + R);
+const M = ringS.length;
+const VPW = M * RS, IPW = (M - 1) * RS * 6;
+const RV = R * 1.06;
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const band = (u, a, b, w) => smooth(a, a + w, u) * (1 - smooth(b - w, b, u));
+function profile(s) {
+  const total = BODY_LEN + 2 * R, u = (s + R) / total;
+  const x = (s + R) / (2.2 * R);
+  let f = x < 1 ? Math.sqrt(Math.max(0, 1 - (1 - x) * (1 - x))) : 1;
+  const y = (BODY_LEN + R - s) / (0.2 * total);
+  if (y < 1) f *= Math.pow(Math.sin(Math.max(0, y) * Math.PI / 2), 0.7);
+  return RV * f * (1 + 0.1 * band(u, 0.17, 0.31, 0.03));
+}
+const ringR = new Float32Array(M), ringSlope = new Float32Array(M), ringMask = new Float32Array(M);
+for (let k = 0; k < M; k++) {
+  ringR[k] = (k === 0 || k === M - 1) ? 0 : profile(ringS[k]);
+  ringSlope[k] = Math.max(-2.5, Math.min(2.5, (profile(ringS[k] + 0.004) - profile(ringS[k] - 0.004)) / 0.008));
+  const u = (ringS[k] + R) / (BODY_LEN + 2 * R);
+  ringMask[k] = band(u, 0.06, 0.94, 0.1);
+}
+const cosT = new Float32Array(RS), sinT = new Float32Array(RS);
+for (let j = 0; j < RS; j++) { cosT[j] = Math.cos(j / RS * Math.PI * 2); sinT[j] = Math.sin(j / RS * Math.PI * 2); }
+
+const skinPos = new Float32Array(MAX_WORMS * VPW * 3);
+const skinNrm = new Float32Array(MAX_WORMS * VPW * 3);
+const skinCol = new Float32Array(MAX_WORMS * VPW * 3);
+const skinUv = new Float32Array(MAX_WORMS * VPW * 2);
+const skinIdx = new Uint32Array(MAX_WORMS * IPW);
+{
+  const base = new THREE.Color(), clit = new THREE.Color(), tip = new THREE.Color(), c = new THREE.Color();
+  let ii = 0;
+  for (let w = 0; w < MAX_WORMS; w++) {
+    base.setHSL((0.955 + Math.random() * 0.04) % 1, 0.78 + Math.random() * 0.14, 0.075 + Math.random() * 0.045);
+    clit.setHSL(0.01, 0.6, 0.2); tip.setHSL(0.98, 0.65, 0.17);
+    for (let k = 0; k < M; k++) {
+      const u = (ringS[k] + R) / (BODY_LEN + 2 * R);
+      c.copy(base).lerp(tip, 0.55 * (1 - smooth(0.0, 0.09, u))).lerp(clit, 0.5 * band(u, 0.17, 0.31, 0.03));
+      c.multiplyScalar(1 - 0.25 * smooth(0.8, 1, u));
+      for (let j = 0; j < RS; j++) {
+        const v = w * VPW + k * RS + j;
+        skinCol[v * 3] = c.r; skinCol[v * 3 + 1] = c.g; skinCol[v * 3 + 2] = c.b;
+        skinUv[v * 2] = ringS[k] / 0.048; skinUv[v * 2 + 1] = j / RS;
+      }
+    }
+    for (let k = 0; k < M - 1; k++) for (let j = 0; j < RS; j++) {
+      const a = w * VPW + k * RS + j, bb = a + RS;
+      const c2 = w * VPW + k * RS + (j + 1) % RS, d = c2 + RS;
+      skinIdx[ii++] = a; skinIdx[ii++] = c2; skinIdx[ii++] = bb;
+      skinIdx[ii++] = c2; skinIdx[ii++] = d; skinIdx[ii++] = bb;
+    }
+  }
+}
+function makeStripeTexture(srgb) {
+  // body annuli: a narrow groove once per tile
+  const c = document.createElement('canvas'); c.width = 64; c.height = 4;
+  const g = c.getContext('2d'), img = g.createImageData(64, 4);
+  for (let x = 0; x < 64; x++) {
+    const d = Math.min(x, 64 - x) / 7;
+    const hgt = 1 - Math.exp(-d * d);
+    const v = Math.round((srgb ? 0.86 + 0.14 * hgt : hgt) * 255);
+    for (let y = 0; y < 4; y++) { const o = (y * 64 + x) * 4; img.data[o] = img.data[o + 1] = img.data[o + 2] = v; img.data[o + 3] = 255; }
+  }
+  g.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = 4;
+  return t;
+}
+const skinGeo = new THREE.BufferGeometry();
+const skinPosAttr = new THREE.BufferAttribute(skinPos, 3).setUsage(THREE.DynamicDrawUsage);
+const skinNrmAttr = new THREE.BufferAttribute(skinNrm, 3).setUsage(THREE.DynamicDrawUsage);
+skinGeo.setAttribute('position', skinPosAttr);
+skinGeo.setAttribute('normal', skinNrmAttr);
+skinGeo.setAttribute('color', new THREE.BufferAttribute(skinCol, 3));
+skinGeo.setAttribute('uv', new THREE.BufferAttribute(skinUv, 2));
+skinGeo.setIndex(new THREE.BufferAttribute(skinIdx, 1));
+const skinMat = new THREE.MeshPhysicalMaterial({
+  vertexColors: true, map: makeStripeTexture(true), bumpMap: makeStripeTexture(false), bumpScale: 0.45,
+  roughness: 0.34, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.16,
+  emissive: 0x140103, envMapIntensity: 0.85,
+});
+const skin = new THREE.Mesh(skinGeo, skinMat);
+skin.castShadow = skin.receiveShadow = true;
+skin.frustumCulled = false;
+scene.add(skin);
+
+const rc = new Float32Array(M * 3);
+function updateSkin() {
+  const tail = 3 + (N - 1) * 2;                  // ring index of the last ball
+  for (let w = 0; w < nw; w++) {
+    const b = w * N, e = b + N - 1;
+    // ---- ring centres: nose cap, Catmull-Rom through the balls, tail cap
+    let hx = px[b] - px[b + 1], hy = py[b] - py[b + 1], hz = pz[b] - pz[b + 1];
+    let l = Math.sqrt(hx * hx + hy * hy + hz * hz) || 1; hx /= l; hy /= l; hz /= l;
+    for (let k = 0; k < 3; k++) {
+      const s = -ringS[k];
+      rc[k * 3] = px[b] + hx * s; rc[k * 3 + 1] = py[b] + hy * s; rc[k * 3 + 2] = pz[b] + hz * s;
+    }
+    for (let j = 0; j < N - 1; j++) {
+      const a = b + j, c = a + 1, o = (3 + j * 2) * 3;
+      rc[o] = px[a]; rc[o + 1] = py[a]; rc[o + 2] = pz[a];
+      let p0x, p0y, p0z, p3x, p3y, p3z;
+      if (j > 0) { p0x = px[a - 1]; p0y = py[a - 1]; p0z = pz[a - 1]; }
+      else { p0x = 2 * px[a] - px[c]; p0y = 2 * py[a] - py[c]; p0z = 2 * pz[a] - pz[c]; }
+      if (j < N - 2) { p3x = px[c + 1]; p3y = py[c + 1]; p3z = pz[c + 1]; }
+      else { p3x = 2 * px[c] - px[a]; p3y = 2 * py[c] - py[a]; p3z = 2 * pz[c] - pz[a]; }
+      rc[o + 3] = (9 * (px[a] + px[c]) - p0x - p3x) * 0.0625;
+      rc[o + 4] = (9 * (py[a] + py[c]) - p0y - p3y) * 0.0625;
+      rc[o + 5] = (9 * (pz[a] + pz[c]) - p0z - p3z) * 0.0625;
+    }
+    rc[tail * 3] = px[e]; rc[tail * 3 + 1] = py[e]; rc[tail * 3 + 2] = pz[e];
+    let tdx = px[e] - px[e - 1], tdy = py[e] - py[e - 1], tdz = pz[e] - pz[e - 1];
+    l = Math.sqrt(tdx * tdx + tdy * tdy + tdz * tdz) || 1; tdx /= l; tdy /= l; tdz /= l;
+    for (let k = tail + 1; k < M; k++) {
+      const s = ringS[k] - BODY_LEN;
+      rc[k * 3] = px[e] + tdx * s; rc[k * 3 + 1] = py[e] + tdy * s; rc[k * 3 + 2] = pz[e] + tdz * s;
+    }
+    // ---- sweep a twist-free frame down the body
+    let ux = refU[w * 3], uy = refU[w * 3 + 1], uz = refU[w * 3 + 2];
+    const pt = simTime * 5 * wSpeed[w] + wPhase[w];
+    let vo = w * VPW * 3;
+    for (let k = 0; k < M; k++) {
+      const k0 = k > 0 ? k - 1 : 0, k1 = k < M - 1 ? k + 1 : M - 1;
+      let tx = rc[k1 * 3] - rc[k0 * 3], ty = rc[k1 * 3 + 1] - rc[k0 * 3 + 1], tz = rc[k1 * 3 + 2] - rc[k0 * 3 + 2];
+      l = Math.sqrt(tx * tx + ty * ty + tz * tz) || 1; tx /= l; ty /= l; tz /= l;
+      const d = ux * tx + uy * ty + uz * tz;
+      ux -= tx * d; uy -= ty * d; uz -= tz * d;
+      l = Math.sqrt(ux * ux + uy * uy + uz * uz);
+      if (l < 1e-5) {
+        if (Math.abs(ty) < 0.9) { ux = -tx * ty; uy = 1 - ty * ty; uz = -tz * ty; }
+        else { ux = 1 - tx * tx; uy = -ty * tx; uz = -tz * tx; }
+        l = Math.sqrt(ux * ux + uy * uy + uz * uz);
+      }
+      ux /= l; uy /= l; uz /= l;
+      if (k === 0) { refU[w * 3] = ux; refU[w * 3 + 1] = uy; refU[w * 3 + 2] = uz; }
+      const wx = ty * uz - tz * uy, wy = tz * ux - tx * uz, wz = tx * uy - ty * ux;
+      const r = ringR[k] * (1 + 0.07 * ringMask[k] * Math.sin(pt - ringS[k] * 3.6));
+      const sl = ringSlope[k];
+      const cx = rc[k * 3], cy = rc[k * 3 + 1], cz = rc[k * 3 + 2];
+      for (let j = 0; j < RS; j++) {
+        const cs = cosT[j], sn = sinT[j];
+        const rx = ux * cs + wx * sn, ry = uy * cs + wy * sn, rz = uz * cs + wz * sn;
+        skinPos[vo] = cx + rx * r; skinPos[vo + 1] = cy + ry * r; skinPos[vo + 2] = cz + rz * r;
+        let nx = rx - tx * sl, ny = ry - ty * sl, nz = rz - tz * sl;
+        const nl = 1 / Math.sqrt(nx * nx + ny * ny + nz * nz);
+        skinNrm[vo] = nx * nl; skinNrm[vo + 1] = ny * nl; skinNrm[vo + 2] = nz * nl;
+        vo += 3;
+      }
+    }
+  }
+  skinPosAttr.needsUpdate = true; skinNrmAttr.needsUpdate = true;
+}
+
+/* ============================================================================
+   DEBUG VIEWS: ball chain, and the voxel collision pattern of every worm
+   ========================================================================== */
+const ballMesh = new THREE.InstancedMesh(
+  new THREE.SphereGeometry(R * 0.8, 14, 10),
+  new THREE.MeshStandardMaterial({ color: 0x3fd9c0, roughness: 0.5, emissive: 0x0d4a41 }), MAX_BALLS);
+ballMesh.frustumCulled = false; ballMesh.visible = false;
+{
+  const a = ballMesh.instanceMatrix.array;
+  for (let i = 0; i < MAX_BALLS; i++) { a[i * 16] = a[i * 16 + 5] = a[i * 16 + 10] = a[i * 16 + 15] = 1; }
+  ballMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+}
+scene.add(ballMesh);
+const linePos = new Float32Array(MAX_WORMS * (N - 1) * 6);
+const lineGeo = new THREE.BufferGeometry();
+lineGeo.setAttribute('position', new THREE.BufferAttribute(linePos, 3).setUsage(THREE.DynamicDrawUsage));
+const lineMesh = new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({ color: 0xffffff }));
+lineMesh.frustumCulled = false; lineMesh.visible = false;
+scene.add(lineMesh);
+
+function updateSkeleton() {
+  const a = ballMesh.instanceMatrix.array;
+  for (let i = 0; i < nb; i++) { const o = i * 16; a[o + 12] = px[i]; a[o + 13] = py[i]; a[o + 14] = pz[i]; }
+  ballMesh.instanceMatrix.needsUpdate = true;
+  let o = 0;
+  for (let w = 0; w < nw; w++) for (let k = 0; k < N - 1; k++) {
+    const i = w * N + k;
+    linePos[o++] = px[i]; linePos[o++] = py[i]; linePos[o++] = pz[i];
+    linePos[o++] = px[i + 1]; linePos[o++] = py[i + 1]; linePos[o++] = pz[i + 1];
+  }
+  lineGeo.attributes.position.needsUpdate = true;
+}
+
+const VOX_MAX = 60000;
+const voxGeo = new THREE.BoxGeometry(1, 1, 1);
+const voxColAttr = new THREE.InstancedBufferAttribute(new Float32Array(VOX_MAX * 4), 4).setUsage(THREE.DynamicDrawUsage);
+voxGeo.setAttribute('aCol', voxColAttr);
+const voxMesh = new THREE.InstancedMesh(voxGeo, new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  vertexShader: `
+    attribute vec4 aCol; varying vec3 vP; varying vec4 vC;
+    void main() { vP = position; vC = aCol;
+      gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `
+    varying vec3 vP; varying vec4 vC;
+    void main() { vec3 a = abs(vP);
+      float e = step(0.465, a.x) + step(0.465, a.y) + step(0.465, a.z);
+      gl_FragColor = vec4(vC.rgb, mix(vC.a, 0.55, step(1.5, e))); }`,
+}), VOX_MAX);
+voxMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+voxMesh.frustumCulled = false; voxMesh.visible = false; voxMesh.count = 0;
+scene.add(voxMesh);
+const voxMap = new Map();
+let voxCount = 0;
+
+function updateVoxels() {
+  // For every worm: the voxels its balls sit in (orange) and that set grown by one voxel (teal).
+  const m = voxMesh.instanceMatrix.array, col = voxColAttr.array;
+  let n = 0;
+  for (let w = 0; w < nw; w++) {
+    voxMap.clear();
+    for (let i = w * N, e = i + N; i < e; i++) {
+      const ix = Math.floor(px[i] * INV_VOX) + 512, iy = Math.floor(py[i] * INV_VOX) + 512, iz = Math.floor(pz[i] * INV_VOX) + 512;
+      for (let dz = -1; dz <= 1; dz++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const key = (ix + dx) + (iy + dy) * 1024 + (iz + dz) * 1048576;
+        if ((dx | dy | dz) === 0) voxMap.set(key, 1); else if (!voxMap.has(key)) voxMap.set(key, 0);
+      }
+    }
+    if (n + voxMap.size > VOX_MAX) break;
+    for (const [key, occ] of voxMap) {
+      const ix = key % 1024 - 512, iy = Math.floor(key / 1024) % 1024 - 512, iz = Math.floor(key / 1048576) - 512;
+      const o = n * 16;
+      m[o] = VOX; m[o + 1] = 0; m[o + 2] = 0; m[o + 3] = 0;
+      m[o + 4] = 0; m[o + 5] = VOX; m[o + 6] = 0; m[o + 7] = 0;
+      m[o + 8] = 0; m[o + 9] = 0; m[o + 10] = VOX; m[o + 11] = 0;
+      m[o + 12] = (ix + 0.5) * VOX; m[o + 13] = (iy + 0.5) * VOX; m[o + 14] = (iz + 0.5) * VOX; m[o + 15] = 1;
+      const q = n * 4;
+      if (occ) { col[q] = 1.0; col[q + 1] = 0.62; col[q + 2] = 0.2; col[q + 3] = 0.16; }
+      else { col[q] = 0.25; col[q + 1] = 0.85; col[q + 2] = 0.75; col[q + 3] = 0.025; }
+      n++;
+    }
+  }
+  voxMesh.count = voxCount = n;
+  voxMesh.instanceMatrix.needsUpdate = true; voxColAttr.needsUpdate = true;
+}
+
+function applyDrawRanges() {
+  skinGeo.setDrawRange(0, nw * IPW);
+  ballMesh.count = nb;
+  lineGeo.setDrawRange(0, nw * (N - 1) * 2);
+}
+
+/* ============================================================================
+   TARGET MARKER + INPUT
+   ========================================================================== */
+const marker = new THREE.Group();
+const ringMat = new THREE.MeshBasicMaterial({ color: 0x5ff2d9, transparent: true, opacity: 0.9, depthWrite: false, side: THREE.DoubleSide });
+const pulseMat = ringMat.clone();
+const mRing = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.36, 48), ringMat);
+const mPulse = new THREE.Mesh(new THREE.RingGeometry(0.3, 0.34, 48), pulseMat);
+const mDot = new THREE.Mesh(new THREE.CircleGeometry(0.06, 20), ringMat);
+marker.add(mRing, mPulse, mDot);
+marker.renderOrder = 2;
+scene.add(marker);
+let markerT = 0;
+const zAxis = new THREE.Vector3(0, 0, 1);
+
+function setTarget(point, normal) {
+  target.copy(point);
+  marker.position.copy(point).addScaledVector(normal, 0.015);
+  marker.quaternion.setFromUnitVectors(zAxis, normal);
+  markerT = 0;
+  for (let w = 0; w < nw; w++) scatterGoal(w);
+}
+setTarget(target.clone(), new THREE.Vector3(0, 1, 0));
+
+const raycaster = new THREE.Raycaster(), ndc = new THREE.Vector2(), nrm = new THREE.Vector3();
+let down = null;
+renderer.domElement.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY, b: e.button }; });
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (!down || down.b !== 0) { down = null; return; }
+  const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
+  down = null;
+  if (moved > 5) return;                         // that was an orbit drag, not a click
+  ndc.set(e.clientX / window.innerWidth * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const hit = raycaster.intersectObjects(clickable, false)[0];
+  if (!hit) return;
+  nrm.copy(hit.face.normal).transformDirection(hit.object.matrixWorld);
+  setTarget(hit.point, nrm);
+});
+
+const $ = (id) => document.getElementById(id);
+let paused = false;
+function setSkeleton(on) {
+  $('skel').checked = on;
+  ballMesh.visible = lineMesh.visible = on;
+  skinMat.transparent = on; skinMat.opacity = on ? 0.3 : 1; skinMat.depthWrite = !on;
+  skin.castShadow = !on;
+  skinMat.needsUpdate = true;
+}
+function setVoxels(on) { $('vox').checked = on; voxMesh.visible = on; }
+function setPaused(on) { $('pause').checked = paused = on; }
+$('count').addEventListener('input', (e) => { $('countOut').value = e.target.value; setCount(+e.target.value, false); });
+$('speed').addEventListener('input', (e) => { P.speed = +e.target.value; $('speedOut').value = P.speed.toFixed(1); });
+$('skel').addEventListener('change', (e) => setSkeleton(e.target.checked));
+$('vox').addEventListener('change', (e) => setVoxels(e.target.checked));
+$('pause').addEventListener('change', (e) => setPaused(e.target.checked));
+$('reset').addEventListener('click', () => setCount(nw, true));
+window.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' && e.target.type !== 'range' && e.target.type !== 'checkbox') return;
+  if (e.code === 'KeyB') setSkeleton(!ballMesh.visible);
+  else if (e.code === 'KeyV') setVoxels(!voxMesh.visible);
+  else if (e.code === 'KeyR') setCount(nw, true);
+  else if (e.code === 'Space') { e.preventDefault(); setPaused(!paused); }
+});
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+/* ============================================================================
+   MAIN LOOP
+   ========================================================================== */
+setCount(+$('count').value, true);
+
+let last = performance.now(), acc = 0, fps = 60, statClock = 0;
+function frame(now) {
+  requestAnimationFrame(frame);
+  let dt = (now - last) / 1000; last = now;
+  if (dt > 0.1) dt = 0.1;
+  if (dt > 0) fps += (1 / dt - fps) * 0.05;
+  if (!paused) {
+    acc += dt;
+    let steps = 0;
+    while (acc >= FIXED_DT && steps < 2) { step(FIXED_DT); acc -= FIXED_DT; steps++; }
+    if (acc > FIXED_DT) acc = 0;
+  }
+  updateSkin();
+  if (ballMesh.visible) updateSkeleton();
+  if (voxMesh.visible) updateVoxels();
+
+  markerT += dt;
+  const p = (markerT * 0.9) % 1;
+  mPulse.scale.setScalar(1 + p * 2.2); pulseMat.opacity = 0.8 * (1 - p);
+
+  statClock += dt;
+  if (statClock > 0.25) {
+    statClock = 0;
+    $('stats').textContent =
+      `${nw} worms · ${nb} balls · ${fps.toFixed(0)} fps\n` +
+      `${statPairs} pair tests / substep\n` +
+      `${statContacts} balls in contact · physics ${statMs.toFixed(1)} ms` +
+      (voxMesh.visible ? `\n${voxCount} collision voxels shown` : '');
+  }
+  controls.update();
+  renderer.render(scene, camera);
+}
+window.__wormsReady = true;
+window.sim = { P, step, target, setCount, setTarget, state: () => ({ nw, nb, px, py, pz, vx, vy, vz, chas }),
+  profile(n = 200) {
+    const T = { grid: 0, links: 0, bend: 0, balls: 0, statics: 0, drive: 0, skin: 0 }, h = FIXED_DT / P.substeps;
+    const tm = (k, f) => { const t = performance.now(); f(); T[k] += performance.now() - t; };
+    for (let q = 0; q < n; q++) {
+      tm('grid', buildGrid); tm('links', solveLinks); tm('bend', solveBend); tm('balls', solveBallBall);
+      tm('statics', solveStatics); tm('drive', () => drive(h)); tm('skin', updateSkin);
+    }
+    for (const k in T) T[k] = +(T[k] / n).toFixed(3);
+    return T;
+  } };
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
