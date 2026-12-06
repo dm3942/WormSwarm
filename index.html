@@ -5,7 +5,8 @@
 <title>Worm Swarm — ball-chain physics</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #14161a;
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #14161a; overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
     font-family: system-ui, "Segoe UI", Roboto, sans-serif; color: #dfe3ea; }
   canvas { display: block; touch-action: none; cursor: crosshair; }
   #hud { position: fixed; left: 14px; top: 14px; width: 262px; padding: 12px 14px 10px;
@@ -41,7 +42,7 @@
 <body>
 <div id="hud">
   <h1>Worm Swarm</h1>
-  <p>Click the ground to call the swarm, or click a meat to feed it. Drag to orbit, right-drag to pan, scroll to zoom. <kbd>S</kbd> shows the ball chain, <kbd>C</kbd> the collision voxels.</p>
+  <p>Click or tap the ground to call the swarm, or a meat to feed it. Drag to orbit, right-drag to pan, scroll to zoom. <kbd>S</kbd> shows the ball chain, <kbd>C</kbd> the collision voxels.</p>
   <div class="row"><span>Worms</span><input id="count" type="range" min="1" max="100" value="100"><output id="countOut">100</output></div>
   <div class="row"><span>Speed</span><input id="speed" type="range" min="0.5" max="6" step="0.1" value="3"><output id="speedOut">3.0</output></div>
   <div class="checks">
@@ -1741,20 +1742,49 @@ function feedSwarm(mi) {                         // send the swarm to eat a meat
 }
 
 const raycaster = new THREE.Raycaster(), ndc = new THREE.Vector2(), nrm = new THREE.Vector3();
-let down = null;
-renderer.domElement.addEventListener('pointerdown', (e) => { down = { x: e.clientX, y: e.clientY, b: e.button }; });
-renderer.domElement.addEventListener('pointerup', (e) => {
-  if (!down || down.b !== 0) { down = null; return; }
-  const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y);
-  down = null;
-  if (moved > 5) return;                         // that was an orbit drag, not a click
-  ndc.set(e.clientX / window.innerWidth * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
+function pick(clientX, clientY) {                // what is under this point of the page: a meat, or a spot to go to
+  const r = renderer.domElement.getBoundingClientRect();
+  ndc.set((clientX - r.left) / r.width * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
   const hit = raycaster.intersectObjects([...clickable, ...meatMeshes], false)[0];
   if (!hit) return;
   if (hit.object.userData.meat !== undefined) { feedSwarm(hit.object.userData.meat); return; }
   nrm.copy(hit.face.normal).transformDirection(hit.object.matrixWorld);
   setTarget(hit.point, nrm);
+}
+
+/* A click and an orbit drag start the same way; they are told apart by how far the pointer strays. A mouse
+   click does not move at all, but a finger rolls as it lands and lifts, so a touch gets a wider allowance.
+   The orbit controls have already turned that roll into a small camera move by the time the finger lifts:
+   a press that turns out to be a tap puts the camera back first, then picks what was under the finger. */
+const TAP_SLOP = { mouse: 5, pen: 10, touch: 18 };   // CSS pixels
+const TAP_MS = 450;                                  // a longer press that moved at all is a (small) drag
+const press = new Map();                             // pointers that are down
+let pressMulti = false;                              // a second finger joined: pinch or pan, never a tap
+const camAtDown = new THREE.Vector3(), tgtAtDown = new THREE.Vector3();
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (e.isPrimary) press.clear();                    // first finger of a new gesture: nothing older can still be down
+  pressMulti = press.size > 0;
+  if (!pressMulti) { camAtDown.copy(camera.position); tgtAtDown.copy(controls.target); }
+  press.set(e.pointerId, { x: e.clientX, y: e.clientY, b: e.button, t: performance.now(), far: 0 });
+});
+renderer.domElement.addEventListener('pointermove', (e) => {
+  const p = press.get(e.pointerId);
+  if (p) p.far = Math.max(p.far, Math.hypot(e.clientX - p.x, e.clientY - p.y));
+});
+renderer.domElement.addEventListener('pointercancel', (e) => { press.delete(e.pointerId); });
+renderer.domElement.addEventListener('pointerup', (e) => {
+  const p = press.get(e.pointerId);
+  press.delete(e.pointerId);
+  if (!p || pressMulti || p.b !== 0) return;
+  const far = Math.max(p.far, Math.hypot(e.clientX - p.x, e.clientY - p.y));
+  if (far > (TAP_SLOP[e.pointerType] || TAP_SLOP.mouse)) return;         // that was an orbit drag
+  if (far > TAP_SLOP.mouse && performance.now() - p.t > TAP_MS) return;  // so was that, a slow short one
+  if (far > 0) {                                     // undo the nudge the tap gave the camera, and its glide
+    controls.enableDamping = false; controls.update(); controls.enableDamping = true;
+    camera.position.copy(camAtDown); controls.target.copy(tgtAtDown); controls.update();
+  }
+  pick(p.x, p.y);
 });
 
 const $ = (id) => document.getElementById(id);
