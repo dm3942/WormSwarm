@@ -29,6 +29,16 @@
   button:hover { background: rgba(255, 255, 255, .12); }
   #stats { margin-top: 9px; padding-top: 8px; border-top: 1px solid rgba(255, 255, 255, .08);
     font: 11px ui-monospace, Consolas, monospace; color: #8f98a8; white-space: pre-line; }
+  #bars { position: fixed; inset: 0; overflow: hidden; pointer-events: none; }
+  .bar { position: absolute; left: 0; top: 0; width: 118px; padding: 4px 7px 7px; border-radius: 8px;
+    background: rgba(18, 20, 25, .78); border: 1px solid rgba(255, 255, 255, .14); box-shadow: 0 2px 10px rgba(0, 0, 0, .35);
+    font-size: 11px; font-weight: 600; color: #fff; opacity: 0; transition: opacity .35s; will-change: transform; }
+  .bar.on { opacity: 1; }
+  .bar .lbl { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
+  .bar .track { height: 7px; margin-top: 3px; border-radius: 4px; background: rgba(255, 255, 255, .16); overflow: hidden; }
+  .bar .fill { height: 100%; border-radius: 4px; transition: width .2s, background-color .2s; }
+  .bar::after { content: ""; position: absolute; left: 50%; bottom: -6px; margin-left: -5px;
+    border: 5px solid transparent; border-bottom: 0; border-top-color: rgba(18, 20, 25, .78); }
   #fail { position: fixed; inset: 0; display: none; place-items: center; text-align: center; padding: 24px;
     color: #c9cfda; font-size: 14px; }
 </style>
@@ -40,6 +50,7 @@
 </script>
 </head>
 <body>
+<div id="bars"></div>
 <div id="hud">
   <h1>Worm Swarm</h1>
   <p>Click or tap the ground to call the swarm, or a meat to feed it. Drag to orbit, right-drag to pan, scroll to zoom. <kbd>S</kbd> shows the ball chain, <kbd>C</kbd> the collision voxels.</p>
@@ -1317,7 +1328,7 @@ function buildMeats() {
 function restockMeats() {                       // put every eaten piece back
   eatMeat = -1;
   for (const m of meats) {
-    m.occ.set(m.occ0); m.count = m.total; m.falling = false;
+    m.occ.set(m.occ0); m.count = m.total; m.falling = false; m.barOn = false; m.doneAt = 0;
     m.pShift.fill(0); m.pOff.fill(0); m.pAlive.fill(1); m.pW.set(m.pW0);
     m.posAttr.array.set(m.basePos);
     m.posAttr.clearUpdateRanges(); m.posAttr.needsUpdate = true;
@@ -1736,6 +1747,7 @@ function feedSwarm(mi) {                         // send the swarm to eat a meat
   const m = meats[mi];
   if (!m || m.count === 0) return;
   eatMeat = mi;
+  m.barOn = true;                                // its status bar appears (and stays while any of it is left)
   target.set(m.x, m.y, m.z);
   placeMarker(target, new THREE.Vector3(0, 1, 0), (m.radius + 0.25) / 0.33, 0xffb347);
   for (let w = 0; w < nw; w++) { scatterGoal(w); wChew[w] = 0; nearestBlock(w); }
@@ -1788,6 +1800,43 @@ renderer.domElement.addEventListener('pointerup', (e) => {
 });
 
 const $ = (id) => document.getElementById(id);
+
+/* ---- a status bar hovering over each food: 100 when untouched, 0 when it is all eaten. It shows up when the
+   food is first clicked and is drawn as a page element pinned to a point above the food, so it stays readable
+   and the same size from any camera angle. */
+const BAR_LINGER = 2.5;                          // seconds an emptied bar stays up showing 0
+function makeBars() {
+  for (const m of meats) {
+    const el = document.createElement('div');
+    el.className = 'bar';
+    el.innerHTML = '<div class="lbl"><span></span><span></span></div><div class="track"><div class="fill"></div></div>';
+    el.querySelector('span').textContent = m.name[0].toUpperCase() + m.name.slice(1);
+    $('bars').appendChild(el);
+    m.bar = { el, num: el.querySelectorAll('span')[1], fill: el.querySelector('.fill'), pct: -1, on: false };
+    m.barOn = false; m.doneAt = 0;
+  }
+}
+const _bv = new THREE.Vector3();
+function updateBars(now) {
+  for (const m of meats) {
+    const b = m.bar;
+    if (m.count === 0 && m.barOn && !m.doneAt) m.doneAt = now;
+    _bv.set(m.x, m.maxy + 0.45, m.z).project(camera);
+    const on = m.barOn && _bv.z > -1 && _bv.z < 1 && !(m.doneAt && now - m.doneAt > BAR_LINGER * 1000);
+    if (on !== b.on) { b.on = on; b.el.classList.toggle('on', on); }
+    if (!m.barOn) continue;
+    const pct = Math.ceil(100 * m.count / m.total);                      // 0 only once the last bite is gone
+    if (pct !== b.pct) {
+      b.pct = pct;
+      b.num.textContent = pct;
+      b.fill.style.width = pct + '%';
+      b.fill.style.backgroundColor = `hsl(${Math.round(pct * 1.25)}, 78%, 52%)`;   // green -> amber -> red
+    }
+    const x = (_bv.x * 0.5 + 0.5) * window.innerWidth, y = (-_bv.y * 0.5 + 0.5) * window.innerHeight;
+    b.el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -100%) translateY(-8px)`;
+  }
+}
+
 let paused = false;
 function setSkeleton(on) {
   skeletonOn = on;
@@ -1827,6 +1876,7 @@ window.addEventListener('resize', () => {
    ========================================================================== */
 const _tMeat = performance.now();
 buildMeats();
+makeBars();
 const meatBuildMs = Math.round(performance.now() - _tMeat);
 setTarget(target.clone(), new THREE.Vector3(0, 1, 0));
 setCount(+$('count').value, true);
@@ -1866,6 +1916,7 @@ function frame(now) {
       (voxMesh.visible ? `\n${voxCount} collision voxels shown` : '');
   }
   controls.update();
+  updateBars(now);
   renderer.render(scene, camera);
 }
 window.__wormsReady = true;
