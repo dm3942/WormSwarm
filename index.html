@@ -41,12 +41,10 @@
 <body>
 <div id="hud">
   <h1>Worm Swarm</h1>
-  <p>Click the ground to call the swarm, or click a meat to feed it. Drag to orbit, right-drag to pan, scroll to zoom.</p>
-  <div class="row"><span>Worms</span><input id="count" type="range" min="1" max="400" value="140"><output id="countOut">140</output></div>
+  <p>Click the ground to call the swarm, or click a meat to feed it. Drag to orbit, right-drag to pan, scroll to zoom. <kbd>S</kbd> shows the ball chain, <kbd>C</kbd> the collision voxels.</p>
+  <div class="row"><span>Worms</span><input id="count" type="range" min="1" max="100" value="100"><output id="countOut">100</output></div>
   <div class="row"><span>Speed</span><input id="speed" type="range" min="0.5" max="6" step="0.1" value="3"><output id="speedOut">3.0</output></div>
   <div class="checks">
-    <label><input id="skel" type="checkbox"> Show ball chain <kbd>B</kbd></label>
-    <label><input id="vox" type="checkbox"> Show collision voxels <kbd>V</kbd></label>
     <label><input id="pause" type="checkbox"> Pause <kbd>Space</kbd></label>
   </div>
   <div class="btns">
@@ -66,6 +64,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { triTable } from 'three/addons/objects/MarchingCubes.js';
 
 /* ============================================================================
    CONSTANTS
@@ -79,17 +78,16 @@ const DIAM = 2 * R;          // ball diameter == voxel edge
 const LINK = 0.19;           // rest distance between neighbouring balls
 const VOX = DIAM, INV_VOX = 1 / VOX;
 const N0 = 16;               // balls in a newborn worm
-const NMAX = 48;             // a worm stops growing at this many balls
-const MAX_WORMS = 400;
-const MAX_BALLS = MAX_WORMS * NMAX;   // every worm owns a fixed block of NMAX slots
+const NMAX = 48;             // a worm stops growing at this many balls (the first worm has no limit)
+const MAX_WORMS = 100;
 const MARGIN = 0.025;        // contact detection margin (no push inside the margin)
 const RM = R + MARGIN;
 const CONTACT2 = (DIAM * 1.08) * (DIAM * 1.08);
 const BEND_REST = 2 * LINK, BEND_MIN = 1.6 * LINK;
 const FIXED_DT = 1 / 60;
-const B = 0.28, INV_B = 1 / B;        // edge of one meat block
-const CHEW_TIME = 0.25;      // seconds a head must stay on a block before the bite lands
-const RETREAT_TIME = 10;     // seconds a worm stays away after a bite
+const B = 0.28, INV_B = 1 / B;        // edge of one bite (a block-shaped piece of a meat)
+const CHEW_TIME = 0.25;      // seconds a head must stay on a piece before the bite lands
+const RETREAT_TIME = 3;      // seconds a worm stays away after a bite
 
 const P = {
   gravity: 25, substeps: 5, speed: 3,
@@ -106,22 +104,41 @@ const P = {
 /* ============================================================================
    STATE
    ========================================================================== */
-const px = new Float32Array(MAX_BALLS), py = new Float32Array(MAX_BALLS), pz = new Float32Array(MAX_BALLS);
-const ox = new Float32Array(MAX_BALLS), oy = new Float32Array(MAX_BALLS), oz = new Float32Array(MAX_BALLS);
-const vx = new Float32Array(MAX_BALLS), vy = new Float32Array(MAX_BALLS), vz = new Float32Array(MAX_BALLS);
-// contacts gathered during a substep
-const cnx = new Float32Array(MAX_BALLS), cny = new Float32Array(MAX_BALLS), cnz = new Float32Array(MAX_BALLS); // ball-ball normals
-const snx = new Float32Array(MAX_BALLS), sny = new Float32Array(MAX_BALLS), snz = new Float32Array(MAX_BALLS); // static normals
-const cdep = new Float32Array(MAX_BALLS);
-const cpart = new Int32Array(MAX_BALLS);
-const chas = new Uint8Array(MAX_BALLS);       // bit0: touching a ball, bit1: touching a static
-// voxel coordinates of each ball
-const cix = new Int32Array(MAX_BALLS), ciy = new Int32Array(MAX_BALLS), ciz = new Int32Array(MAX_BALLS);
-const bh = new Int32Array(MAX_BALLS);
-const bw = new Uint16Array(MAX_BALLS);        // which worm a ball slot belongs to
-for (let i = 0; i < MAX_BALLS; i++) bw[i] = (i / NMAX) | 0;
+// Ball storage. Worms 1..99 each own a fixed block of NMAX slots. The first worm (index 0) sits after
+// them, at the end of the arrays, so its block can keep growing: the arrays are re-allocated when it
+// runs out of room.
+const TAIL0 = (MAX_WORMS - 1) * NMAX;         // where the first worm's block starts
+let CAP = 0;                                  // total ball slots currently allocated
+let px, py, pz, ox, oy, oz, vx, vy, vz;       // position, previous position, velocity
+let cnx, cny, cnz;                            // contacts gathered during a substep: ball-ball normals
+let snx, sny, snz;                            // ... and static normals
+let cdep, cpart;
+let chas;                                     // bit0: touching a ball, bit1: touching a static
+let cix, ciy, ciz, bh;                        // voxel coordinates and hash bucket of each ball
+let bw;                                       // which worm a ball slot belongs to
+let cellEntries;
+let onResize = null;
+function resize(cap) {
+  const g = (old, T) => { const a = new T(cap); if (old) a.set(old); return a; };
+  px = g(px, Float32Array); py = g(py, Float32Array); pz = g(pz, Float32Array);
+  ox = g(ox, Float32Array); oy = g(oy, Float32Array); oz = g(oz, Float32Array);
+  vx = g(vx, Float32Array); vy = g(vy, Float32Array); vz = g(vz, Float32Array);
+  cnx = g(cnx, Float32Array); cny = g(cny, Float32Array); cnz = g(cnz, Float32Array);
+  snx = g(snx, Float32Array); sny = g(sny, Float32Array); snz = g(snz, Float32Array);
+  cdep = g(cdep, Float32Array); cpart = g(cpart, Int32Array); chas = g(chas, Uint8Array);
+  cix = g(cix, Int32Array); ciy = g(ciy, Int32Array); ciz = g(ciz, Int32Array); bh = g(bh, Int32Array);
+  cellEntries = new Int32Array(cap);
+  bw = new Uint16Array(cap);
+  for (let i = 0; i < TAIL0; i++) bw[i] = ((i / NMAX) | 0) + 1;
+  CAP = cap;
+  if (onResize) onResize();
+}
+resize(TAIL0 + 256);
 // per worm
-const wLen = new Uint8Array(MAX_WORMS);       // current number of balls
+const wStart = new Int32Array(MAX_WORMS);     // first ball slot of each worm
+wStart[0] = TAIL0;
+for (let w = 1; w < MAX_WORMS; w++) wStart[w] = (w - 1) * NMAX;
+const wLen = new Int32Array(MAX_WORMS);       // current number of balls
 const wOffX = new Float32Array(MAX_WORMS), wOffZ = new Float32Array(MAX_WORMS);
 const wTheta = new Float32Array(MAX_WORMS), wSpeed = new Float32Array(MAX_WORMS);
 const wPhase = new Float32Array(MAX_WORMS), wSide = new Float32Array(MAX_WORMS);
@@ -152,7 +169,6 @@ const meats = [];
    ========================================================================== */
 const TABLE = 32768, TMASK = TABLE - 1;
 const cellStart = new Int32Array(TABLE + 1);
-const cellEntries = new Int32Array(MAX_BALLS);
 
 function hashCell(ix, iy, iz) {
   return (Math.imul(ix, 92837111) ^ Math.imul(iy, 689287499) ^ Math.imul(iz, 283923481)) & TMASK;
@@ -161,7 +177,7 @@ function hashCell(ix, iy, iz) {
 function buildGrid() {
   cellStart.fill(0);
   for (let w = 0; w < nw; w++) {
-    for (let i = w * NMAX, e = i + wLen[w]; i < e; i++) {
+    for (let i = wStart[w], e = i + wLen[w]; i < e; i++) {
       const ix = Math.floor(px[i] * INV_VOX), iy = Math.floor(py[i] * INV_VOX), iz = Math.floor(pz[i] * INV_VOX);
       cix[i] = ix; ciy[i] = iy; ciz[i] = iz;
       const h = hashCell(ix, iy, iz);
@@ -172,7 +188,7 @@ function buildGrid() {
   for (let h = 0; h < TABLE; h++) { s += cellStart[h]; cellStart[h] = s; }
   cellStart[TABLE] = s;
   for (let w = 0; w < nw; w++) {
-    for (let i = w * NMAX, e = i + wLen[w]; i < e; i++) cellEntries[--cellStart[bh[i]]] = i;
+    for (let i = wStart[w], e = i + wLen[w]; i < e; i++) cellEntries[--cellStart[bh[i]]] = i;
   }
 }
 
@@ -181,7 +197,7 @@ function buildGrid() {
    ========================================================================== */
 function solveLinks() {
   for (let w = 0; w < nw; w++) {
-    const b = w * NMAX, n = wLen[w];
+    const b = wStart[w], n = wLen[w];
     for (let k = 0; k < n - 1; k++) {
       const i = b + k, j = i + 1;
       const dx = px[j] - px[i], dy = py[j] - py[i], dz = pz[j] - pz[i];
@@ -197,7 +213,7 @@ function solveLinks() {
 function solveBend() {
   const k = P.bendK;
   for (let w = 0; w < nw; w++) {
-    const b = w * NMAX, n = wLen[w];
+    const b = wStart[w], n = wLen[w];
     for (let q = 0; q < n - 2; q++) {
       const i = b + q, j = i + 2;
       const dx = px[j] - px[i], dy = py[j] - py[i], dz = pz[j] - pz[i];
@@ -223,7 +239,7 @@ const hxs = new Int32Array(3), hys = new Int32Array(3), hzs = new Int32Array(3);
 function solveBallBall() {
   let tests = 0;
   for (let w = 0; w < nw; w++) {
-    for (let i = w * NMAX, last = i + wLen[w]; i < last; i++) {
+    for (let i = wStart[w], last = i + wLen[w]; i < last; i++) {
       const ix = cix[i], iy = ciy[i], iz = ciz[i];
       for (let q = 0; q < 3; q++) {
         hxs[q] = Math.imul(ix + q - 1, 92837111); hys[q] = Math.imul(iy + q - 1, 689287499); hzs[q] = Math.imul(iz + q - 1, 283923481);
@@ -259,8 +275,10 @@ function solveBallBall() {
   statPairs += tests;
 }
 
-/* ---- ball against a meat: the meat is a grid of blocks, so only the few cells around the ball are
-        looked at. Returns the nearest block within biting reach, or -1. */
+/* ---- ball against a meat. The meat is a smooth solid cut into block-shaped pieces on a grid, so only
+        the few cells around the ball are looked at. Inside a remaining piece the ball is kept out of
+        the meat's real surface (its distance function), not out of the whole cell.
+        Returns the nearest piece within biting reach, or -1. */
 const REACH_G = (R + 0.08) * INV_B, RM_G = RM * INV_B, R_G = R * INV_B;
 function collideMeat(m, i) {
   const dx = px[i] - m.x, dz = pz[i] - m.z;
@@ -275,6 +293,7 @@ function collideMeat(m, i) {
   if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (z0 < 0) z0 = 0;
   if (x1 >= nx) x1 = nx - 1; if (y1 >= ny) y1 = ny - 1; if (z1 >= nz) z1 = nz - 1;
   let best = -1, bestD = REACH_G;
+  let sSh = -1, sF = 0, sx = 0, sy = 0, sz = 0;   // cached surface distance + direction for one fall offset
   for (let cy = y0; cy <= y1; cy++) for (let cz = z0; cz <= z1; cz++) for (let cx = x0; cx <= x1; cx++) {
     const idx = (cy * nz + cz) * nx + cx;
     if (!occ[idx]) continue;
@@ -300,12 +319,23 @@ function collideMeat(m, i) {
     }
     if (dist < bestD) { bestD = dist; best = idx; }
     if (dist >= RM_G) continue;
+    // the piece only fills part of its cell: use the real surface where that is further away
+    const sh = m.pShift[occ[idx] - 1];
+    if (sh !== sSh) {
+      const X = (gx - nx * 0.5) * B, Y = (gy + sh) * B, Z = (gz - nz * 0.5) * B, f = m.f, e = 0.02;
+      const f0 = f(X, Y, Z);
+      sx = f(X + e, Y, Z) - f0; sy = f(X, Y + e, Z) - f0; sz = f(X, Y, Z + e) - f0;
+      const sl = Math.sqrt(sx * sx + sy * sy + sz * sz) || 1;
+      sx /= sl; sy /= sl; sz /= sl; sF = f0 * INV_B; sSh = sh;
+    }
+    if (sF > dist) { dist = sF; lx = sx; ly = sy; lz = sz; if (dist >= RM_G) continue; }
     const wnx = m.c * lx + m.s * lz, wnz = -m.s * lx + m.c * lz;
     snx[i] += wnx; sny[i] += ly; snz[i] += wnz; chas[i] |= 2;
     if (dist < R_G) {
       const k = R_G - dist, kw = k * B;
       gx += lx * k; gy += ly * k; gz += lz * k;
       px[i] += wnx * kw; py[i] += ly * kw; pz[i] += wnz * kw;
+      sSh = -1;
     }
   }
   return best;
@@ -314,7 +344,7 @@ function collideMeat(m, i) {
 function solveStatics() {
   const ns = statics.length, nm = meats.length;
   for (let w = 0; w < nw; w++) {
-    const b = w * NMAX, e = b + wLen[w];
+    const b = wStart[w], e = b + wLen[w];
     // worm bounds, grown by one voxel
     let mnx = Infinity, mny = Infinity, mnz = Infinity, mxx = -Infinity, mxy = -Infinity, mxz = -Infinity;
     for (let i = b; i < e; i++) {
@@ -406,7 +436,7 @@ const COS_TURN = Math.cos(1.15), SIN_TURN = Math.sin(1.15);
 function drive(h) {
   const aDrive = P.aDrive * h, aFric = P.aFric * h, aSteer = P.aSteer * h, adh = P.adhesion * h;
   for (let w = 0; w < nw; w++) {
-    const b = w * NMAX, n = wLen[w];
+    const b = wStart[w], n = wLen[w];
     // ---- where does this worm want to go?
     let tx, ty, tz, arrive;
     if (wState[w] === 1) { tx = wGoalX[w] - px[b]; ty = 0; tz = wGoalZ[w] - pz[b]; arrive = 1.2; }       // staying away after a bite
@@ -512,14 +542,14 @@ function drive(h) {
 function substep(h) {
   const g = P.gravity * h;
   for (let w = 0; w < nw; w++) {
-    for (let i = w * NMAX, e = i + wLen[w]; i < e; i++) {
+    for (let i = wStart[w], e = i + wLen[w]; i < e; i++) {
       vy[i] -= g;
       ox[i] = px[i]; oy[i] = py[i]; oz[i] = pz[i];
       px[i] += vx[i] * h; py[i] += vy[i] * h; pz[i] += vz[i] * h;
     }
   }
   buildGrid();
-  const top = nw * NMAX;
+  const top = CAP;
   cnx.fill(0, 0, top); cny.fill(0, 0, top); cnz.fill(0, 0, top);
   snx.fill(0, 0, top); sny.fill(0, 0, top); snz.fill(0, 0, top);
   cdep.fill(-1, 0, top); cpart.fill(-1, 0, top); chas.fill(0, 0, top);
@@ -532,14 +562,14 @@ function substep(h) {
 
   const ih = 1 / h;
   for (let w = 0; w < nw; w++) {
-    for (let i = w * NMAX, e = i + wLen[w]; i < e; i++) {
+    for (let i = wStart[w], e = i + wLen[w]; i < e; i++) {
       vx[i] = (px[i] - ox[i]) * ih; vy[i] = (py[i] - oy[i]) * ih; vz[i] = (pz[i] - oz[i]) * ih;
     }
   }
   drive(h);
   const mv = P.maxVel, mv2 = mv * mv;
   for (let w = 0; w < nw; w++) {
-    for (let i = w * NMAX, e = i + wLen[w]; i < e; i++) {
+    for (let i = wStart[w], e = i + wLen[w]; i < e; i++) {
       const s2 = vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i];
       if (s2 > mv2) { const s = mv / Math.sqrt(s2); vx[i] *= s; vy[i] *= s; vz[i] *= s; }
     }
@@ -555,7 +585,7 @@ function step(dt) {
   simTime += dt; stepCount++;
   feeding(dt);
   let c = 0;
-  for (let w = 0; w < nw; w++) for (let i = w * NMAX, e = i + wLen[w]; i < e; i++) if (chas[i]) c++;
+  for (let w = 0; w < nw; w++) for (let i = wStart[w], e = i + wLen[w]; i < e; i++) if (chas[i]) c++;
   statContacts = c;
   statPairs = Math.round(statPairs / P.substeps);
   statMs += (performance.now() - t0 - statMs) * 0.1;
@@ -563,26 +593,28 @@ function step(dt) {
 
 /* ============================================================================
    FEEDING
-   A hungry worm heads for the nearest block of the chosen meat. When its head
-   has rested on a block for a moment the block is removed, the worm gains one
-   ball at its tail, and it stays away for ten seconds before rejoining.
+   A hungry worm heads for the nearest piece of the chosen meat. When its head
+   has rested on a piece for a moment that block-shaped bite is removed, the
+   worm gains one ball at its tail, and it stays away briefly before rejoining.
    ========================================================================== */
 function nearestBlock(w) {
-  const b = w * NMAX, hx = px[b], hy = py[b], hz = pz[b];
+  const m = meats[eatMeat], pw = m.pW, alive = m.pAlive;
+  const b = wStart[w], hx = px[b], hy = py[b], hz = pz[b];
   let best = Infinity, bi = -1;
-  for (let n = 0; n < blockCount; n++) {
-    if (instM[n] !== eatMeat) continue;
-    const dx = instW[n * 3] - hx, dy = instW[n * 3 + 1] - hy, dz = instW[n * 3 + 2] - hz;
+  for (let n = 0; n < m.total; n++) {
+    if (!alive[n]) continue;
+    const dx = pw[n * 3] - hx, dy = pw[n * 3 + 1] - hy, dz = pw[n * 3 + 2] - hz;
     const d = dx * dx + dy * dy + dz * dz;
     if (d < best) { best = d; bi = n; }
   }
-  if (bi >= 0) { wTx[w] = instW[bi * 3]; wTy[w] = instW[bi * 3 + 1]; wTz[w] = instW[bi * 3 + 2]; }
+  if (bi >= 0) { wTx[w] = pw[bi * 3]; wTy[w] = pw[bi * 3 + 1]; wTz[w] = pw[bi * 3 + 2]; }
 }
 
 function growWorm(w) {
   const n = wLen[w];
-  if (n >= NMAX) return;
-  const b = w * NMAX, i = b + n, t = i - 1, p = i - 2;
+  if (w !== 0 && n >= NMAX) return;                 // only the first worm may outgrow the limit
+  if (w === 0 && TAIL0 + n >= CAP) resize(CAP + 512);
+  const b = wStart[w], i = b + n, t = i - 1, p = i - 2;
   px[i] = 2 * px[t] - px[p]; py[i] = 2 * py[t] - py[p]; pz[i] = 2 * pz[t] - pz[p];
   ox[i] = px[i]; oy[i] = py[i]; oz[i] = pz[i];
   vx[i] = vx[t]; vy[i] = vy[t]; vz[i] = vz[t];
@@ -591,10 +623,10 @@ function growWorm(w) {
 }
 
 function bite(w, mi, cell) {
-  const m = meats[mi], b = w * NMAX;
+  const m = meats[mi], b = wStart[w];
   // pick somewhere to go and digest: outward from the meat, past the crowd
   const a = Math.atan2(pz[b] - m.z, px[b] - m.x) + (Math.random() - 0.5) * 1.6;
-  const d = m.radius + 3.5 + Math.random() * 2.5;
+  const d = m.radius + 2 + Math.random() * 2;
   wGoalX[w] = m.x + Math.cos(a) * d; wGoalZ[w] = m.z + Math.sin(a) * d;
   removeBlock(mi, cell);
   growWorm(w);
@@ -634,7 +666,7 @@ function placeWorm(w, slot, cx, cy, cz) {
   const layer = (slot / 10) | 0, col = slot % 10;
   const len = (N0 - 1) * LINK, flip = (col & 1) ? -1 : 1;
   const side = (col - 4.5) * 0.31, y = cy + layer * 0.3;
-  const b = w * NMAX;
+  const b = wStart[w];
   for (let k = 0; k < N0; k++) {
     const a = (k * LINK - len / 2) * flip, i = b + k;
     const jx = (Math.random() - 0.5) * 0.01, jz = (Math.random() - 0.5) * 0.01;
@@ -804,170 +836,529 @@ addSphere(-7, 0.6, 6.5, 1.7);
 addCylinder(-1.5, -8, 1.4, 1.2);
 
 /* ============================================================================
-   MEATS — block models, about a hundred blocks each
-   Every block is one cell of the meat's own grid. A bite empties a cell; the
-   blocks stacked above it drop down one cell so nothing is left hanging.
+   MEATS
+   Each meat is a smooth solid described by a distance function and a colour
+   function. It is cut along a grid into block-shaped pieces (about a hundred
+   per meat). One bite removes one piece, which leaves a block-shaped hole with
+   the inside of the meat showing on its walls. Pieces stacked above a bite
+   drop down one cell so nothing is left hanging.
    ========================================================================== */
-const tint = (hex, jitter = 0.12) => new THREE.Color(hex).multiplyScalar(1 + (Math.random() - 0.5) * jitter);
-const BONE = '#ece2c8';
+// ---- small toolkit for distance functions (world units; x,z centred on the meat, y up from its base)
+const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
+const smin = (a, b, k) => { const h = Math.max(k - Math.abs(a - b), 0) / k; return Math.min(a, b) - h * h * k * 0.25; };
+function sdEllipsoid(x, y, z, rx, ry, rz) {
+  const ax = x / rx, ay = y / ry, az = z / rz;
+  const k0 = Math.sqrt(ax * ax + ay * ay + az * az);
+  if (k0 < 1e-6) return -Math.min(rx, ry, rz);
+  const bx = ax / rx, by = ay / ry, bz = az / rz;
+  return k0 * (k0 - 1) / Math.sqrt(bx * bx + by * by + bz * bz);
+}
+function sdCapsule(x, y, z, ax, ay, az, bx, by, bz, r) {
+  const pax = x - ax, pay = y - ay, paz = z - az, bax = bx - ax, bay = by - ay, baz = bz - az;
+  const h = clamp((pax * bax + pay * bay + paz * baz) / (bax * bax + bay * bay + baz * baz), 0, 1);
+  const dx = pax - bax * h, dy = pay - bay * h, dz = paz - baz * h;
+  return Math.sqrt(dx * dx + dy * dy + dz * dz) - r;
+}
+function sdRoundBox(x, y, z, hx, hy, hz, r) {
+  const qx = Math.abs(x) - hx + r, qy = Math.abs(y) - hy + r, qz = Math.abs(z) - hz + r;
+  const ax = Math.max(qx, 0), ay = Math.max(qy, 0), az = Math.max(qz, 0);
+  return Math.sqrt(ax * ax + ay * ay + az * az) + Math.min(Math.max(qx, qy, qz), 0) - r;
+}
+function extrude(d2, dy, r) {                   // flat outline d2 -> slab (dy = |y - mid| - half height), rounded edges
+  const a = d2 + r, b = dy + r, ap = Math.max(a, 0), bp = Math.max(b, 0);
+  return Math.min(Math.max(a, b), 0) + Math.sqrt(ap * ap + bp * bp) - r;
+}
+// ---- value noise, for mottled surfaces
+function hash3(i, j, k) {
+  let h = Math.imul(i, 374761393) ^ Math.imul(j, 668265263) ^ Math.imul(k, 1274126177);
+  h = Math.imul(h ^ (h >>> 13), 1103515245);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+function noise3(x, y, z) {
+  const i = Math.floor(x), j = Math.floor(y), k = Math.floor(z);
+  let u = x - i, v = y - j, w = z - k;
+  u = u * u * (3 - 2 * u); v = v * v * (3 - 2 * v); w = w * w * (3 - 2 * w);
+  const a = hash3(i, j, k), b = hash3(i + 1, j, k), c = hash3(i, j + 1, k), d = hash3(i + 1, j + 1, k);
+  const e = hash3(i, j, k + 1), f = hash3(i + 1, j, k + 1), g = hash3(i, j + 1, k + 1), h = hash3(i + 1, j + 1, k + 1);
+  const x0 = a + (b - a) * u, x1 = c + (d - c) * u, x2 = e + (f - e) * u, x3 = g + (h - g) * u;
+  const y0 = x0 + (x1 - x0) * v, y1 = x2 + (x3 - x2) * v;
+  return y0 + (y1 - y0) * w;
+}
+// colours are written as sRGB triples; out = a + (b - a) * t
+const set3 = (out, a) => { out[0] = a[0]; out[1] = a[1]; out[2] = a[2]; return out; };
+const mix3 = (out, a, b, t) => { out[0] = a[0] + (b[0] - a[0]) * t; out[1] = a[1] + (b[1] - a[1]) * t; out[2] = a[2] + (b[2] - a[2]) * t; return out; };
+const _s = [0, 0, 0], _i = [0, 0, 0];
 
-function modelPizza() {                     // flat wedge: dough, cheese, toppings, raised crust
-  const out = [], add = (x, y, z, hex) => out.push({ x, y, z: z + 4, c: tint(hex) });
-  const toppings = { '2,0': 'p', '4,-1': 'p', '5,1': 'p', '6,-2': 'p', '7,2': 'p', '7,-1': 'p', '4,1': 'g', '6,0': 'g', '6,2': 'g' };
-  for (let x = 0; x < 8; x++) {
-    const hw = x >> 1;
-    for (let z = -hw; z <= hw; z++) {
-      add(x, 0, z, '#d6a257');
-      add(x, 1, z, Math.abs(z) === hw && x > 0 ? '#d9772b' : (Math.random() < 0.25 ? '#f6d25a' : '#f0bf38'));
-      const t = toppings[x + ',' + z];
-      if (t) add(x, 2, z, t === 'p' ? '#b3261c' : '#4f8a2c');
-    }
+// ---- chicken drumstick: a roasted bulb of meat tapering onto a bone with a knuckle
+const drumMeat = (x, y, z) => smin(sdEllipsoid(x - 0.6, y - 0.63, z, 0.86, 0.63, 0.68), sdEllipsoid(x + 0.22, y - 0.5, z, 0.58, 0.41, 0.44), 0.25);
+function drumBone(x, y, z) {
+  const kx = x + 1.5, ky = y - 0.19, kz = Math.abs(z) - 0.13;
+  return Math.min(sdCapsule(x, y, z, -1.42, 0.2, 0, -0.3, 0.45, 0, 0.105), Math.sqrt(kx * kx + ky * ky + kz * kz) - 0.17);
+}
+const drumF = (x, y, z) => Math.min(drumMeat(x, y, z), drumBone(x, y, z));
+function drumColor(x, y, z, depth, out) {
+  if (drumBone(x, y, z) < drumMeat(x, y, z)) {
+    return mix3(out, [0.95, 0.92, 0.82], [0.84, 0.78, 0.64], noise3(x * 6, y * 6, z * 6) * 0.6 + (depth > 0.04 ? 0.25 : 0));
   }
-  for (let z = -4; z <= 4; z++) { add(8, 0, z, '#b9783a'); add(8, 1, z, '#c2823f'); add(8, 2, z, '#d19650'); }
-  return out;
+  const n1 = noise3(x * 2.3 + 7, y * 2.3, z * 2.3), n2 = noise3(x * 9, y * 9, z * 9);
+  mix3(_s, [0.87, 0.55, 0.17], [0.56, 0.27, 0.07], smooth(0.35, 0.75, n1));
+  mix3(_s, _s, [0.96, 0.74, 0.33], 0.5 * smooth(0.8, 1.2, y));
+  const k = 0.9 + 0.2 * n2; _s[0] *= k; _s[1] *= k; _s[2] *= k;
+  mix3(_i, [0.96, 0.89, 0.77], [0.88, 0.76, 0.62], noise3(x * 4, y * 14, z * 14));
+  return mix3(out, _s, _i, smooth(0.025, 0.07, depth));
 }
 
-function modelDrumstick() {                 // bone knob, shaft, and a rounded bulb of meat
-  const out = [], add = (x, y, z, hex) => out.push({ x, y, z: z + 2, c: tint(hex) });
-  for (let z = -1; z <= 1; z++) for (let y = 0; y < 2; y++) add(0, y, z, '#f3ead6');
-  add(1, 0, 0, BONE); add(1, 1, 0, BONE); add(2, 1, 0, BONE); add(3, 1, 0, BONE);
-  const radii = [1.2, 1.6, 1.9, 2.4, 2.4, 2.4, 1.9, 1.2];
-  radii.forEach((r, q) => {
-    for (let y = 0; y < 4; y++) for (let z = -2; z <= 2; z++) {
-      const dy = y + 0.5 - 2;
-      if (dy * dy + z * z > r * r) continue;
-      add(4 + q, y, z, y === 3 ? (Math.random() < 0.4 ? '#f3b552' : '#eaa23c') : y === 0 ? '#b8651d' : (Math.random() < 0.3 ? '#c9761f' : '#dc8a2c'));
-    }
-  });
-  return out;
+// ---- T-bone steak: a thick slab, seared with grill marks, pink inside, a T of bone through it
+function tboneOutline(x, z) {
+  const ex = (x + 0.4) / 1.06, ez = (z - 0.05) / 0.94, k0 = Math.sqrt(ex * ex + ez * ez);
+  let e = -0.94;
+  if (k0 > 1e-6) { const bx = ex / 1.06, bz = ez / 0.94; e = k0 * (k0 - 1) / Math.sqrt(bx * bx + bz * bz); }
+  const cx = x - 0.88, cz = z - 0.28, c = Math.sqrt(cx * cx + cz * cz) - 0.6;
+  return Math.max(smin(e, c, 0.25), -(z + 0.82));
 }
-
-function modelTBone() {                     // two layers: pink underneath, seared top with grill marks, T-shaped bone
-  const out = [], add = (x, y, z, hex) => out.push({ x, y, z, c: tint(hex) });
-  const rows = [[2, 6], [1, 8], [0, 8], [0, 8], [0, 7], [1, 6], [2, 5]];
-  rows.forEach(([a, b], z) => {
-    for (let x = a; x <= b; x++) {
-      const bone = z === 0 || (x === 5 && z <= 4);
-      const fat = !bone && (x === a || x === b);
-      add(x, 0, z, bone ? BONE : fat ? '#e0c79c' : (Math.random() < 0.3 ? '#b8434d' : '#c8545c'));
-      add(x, 1, z, bone ? '#f3ead6' : fat ? '#c9a271' : ((x + z) % 3 === 0 ? '#3d1e15' : '#7a3d2a'));
-    }
-  });
-  return out;
-}
-
-function modelRibs() {                      // glazed slab with a row of bone ends poking out of both sides
-  const out = [], add = (x, y, z, hex) => out.push({ x, y, z, c: tint(hex) });
-  for (let x = 0; x <= 10; x++) for (let z = 1; z <= 4; z++) {
-    const rib = x % 2 === 1;
-    add(x, 0, z, rib ? '#8a2c1b' : '#6a1e13');
-    add(x, 1, z, Math.random() < 0.12 ? '#2a1512' : rib ? (Math.random() < 0.3 ? '#bd4a26' : '#a8381f') : '#6f2014');
+const tboneF = (x, y, z) => extrude(tboneOutline(x, z), Math.abs(y - 0.26) - 0.26, 0.07);
+function tboneColor(x, y, z, depth, out) {
+  const d2 = tboneOutline(x, z);
+  // bone: a bar along the straight edge and a stem running down through the meat
+  const h = clamp(((x - 0.32) * -0.12 + (z + 0.7) * 1.2) / 1.4544, 0, 1);
+  const sx = x - 0.32 + 0.12 * h, sz = z + 0.7 - 1.2 * h;
+  if (z < -0.64 || sx * sx + sz * sz < 0.0075) {
+    return mix3(out, [0.95, 0.91, 0.80], [0.80, 0.73, 0.60], noise3(x * 7, y * 7, z * 7) * 0.5 + (depth > 0.05 ? 0.2 : 0));
   }
-  for (let x = 1; x <= 9; x += 2) { add(x, 0, 0, '#e6d6b2'); add(x, 0, 5, '#e6d6b2'); }
-  return out;
+  const n1 = noise3(x * 5, y * 5, z * 5);
+  if (d2 + 0.05 * (noise3(x * 4 + 9, 2, z * 4) - 0.5) > -0.105) {   // strip of fat round the edge
+    mix3(_s, [0.93, 0.83, 0.62], [0.72, 0.52, 0.30], n1 * 0.8);
+    set3(_i, [0.95, 0.88, 0.72]);
+    return mix3(out, _s, _i, smooth(0.03, 0.08, depth));
+  }
+  mix3(_s, [0.45, 0.24, 0.16], [0.31, 0.15, 0.10], n1);
+  if (y > 0.4) {                                // grill marks across the top
+    const s = (x * 0.82 + z * 0.57) / 0.36 + 0.07 * (noise3(x * 8, 3, z * 8) - 0.5), m = Math.abs(s - Math.floor(s) - 0.5);
+    mix3(_s, _s, [0.11, 0.06, 0.045], 0.9 * (1 - smooth(0.1, 0.17, m)) * (0.7 + 0.3 * noise3(x * 16, 7, z * 16)));
+    const k = 0.88 + 0.24 * noise3(x * 26, 5, z * 26); _s[0] *= k; _s[1] *= k; _s[2] *= k;   // crust of the sear
+  }
+  mix3(_i, [0.82, 0.31, 0.35], [0.68, 0.20, 0.25], n1);
+  mix3(_i, _i, [0.94, 0.82, 0.76], 0.55 * smooth(0.6, 0.85, noise3(x * 6, y * 3, z * 6)));   // marbling
+  mix3(_s, _s, [0.54, 0.35, 0.29], smooth(0.02, 0.05, depth));                       // grey-brown band under the sear
+  return mix3(out, _s, _i, smooth(0.05, 0.11, depth));
+}
+
+// ---- beef ribs: a glazed rack, a ridge of meat over every bone, bone ends sticking out both sides
+let ribMeat = 0, ribBone = 0, ribRx = 0;
+function ribParts(x, y, z) {
+  const xi = clamp(Math.round((x + 1.25) / 0.5), 0, 5), rx = x - (-1.25 + 0.5 * xi);
+  const az = Math.max(Math.abs(z) - 0.46, 0), bz = Math.max(Math.abs(z) - 0.82, 0);
+  const ridge = Math.sqrt(rx * rx + (y - 0.33) * (y - 0.33) + az * az) - 0.22;
+  ribMeat = smin(sdRoundBox(x, y - 0.21, z, 1.5, 0.2, 0.6, 0.09), ridge, 0.12);
+  ribBone = Math.sqrt(rx * rx + (y - 0.2) * (y - 0.2) + bz * bz) - 0.1;
+  ribRx = rx;
+}
+const ribsF = (x, y, z) => { ribParts(x, y, z); return Math.min(ribMeat, ribBone); };
+function ribsColor(x, y, z, depth, out) {
+  ribParts(x, y, z);
+  if (ribBone < ribMeat) {                      // exposed bone end, darker marrow in the middle of the cut
+    if (Math.abs(z) > 0.89 && ribRx * ribRx + (y - 0.2) * (y - 0.2) < 0.0022) return set3(out, [0.50, 0.30, 0.24]);
+    return mix3(out, [0.93, 0.88, 0.74], [0.80, 0.72, 0.56], noise3(x * 8, y * 8, z * 8) * 0.7);
+  }
+  const n1 = noise3(x * 3, y * 3, z * 3), n2 = 0.7 * noise3(x * 7 + 3, y * 7, z * 3.5) + 0.3 * noise3(x * 19, y * 19, z * 11);
+  mix3(_s, [0.40, 0.09, 0.04], [0.66, 0.22, 0.07], n1);
+  mix3(_s, _s, [0.78, 0.32, 0.10], 0.35 * smooth(0.42, 0.55, y));
+  mix3(_s, _s, [0.15, 0.055, 0.035], 0.9 * smooth(0.56, 0.78, n2));                  // char, streaked along the ribs
+  const k = 0.9 + 0.2 * noise3(x * 24, y * 24, z * 24); _s[0] *= k; _s[1] *= k; _s[2] *= k;
+  if (ribBone < 0) set3(_i, [0.94, 0.90, 0.80]);                                     // the bone runs through the meat
+  else mix3(_i, [0.60, 0.34, 0.28], [0.74, 0.48, 0.40], noise3(x * 6, y * 12, z * 3));
+  mix3(_s, _s, [0.76, 0.36, 0.33], smooth(0.02, 0.05, depth));                       // smoke ring
+  return mix3(out, _s, _i, smooth(0.05, 0.1, depth));
+}
+
+// ---- pizza slice: a wedge of base under sauce and cheese, a raised crust, pepperoni on top
+const PZ_L = 3.6, PZ_SIN = 0.47, PZ_COS = Math.sqrt(1 - PZ_SIN * PZ_SIN);
+const PEPS = [1.05, 0, 1.8, -0.5, 1.95, 0.55, 2.6, -0.95, 2.75, 0.15, 2.55, 0.95];
+function sdPie(u, v) {
+  v = Math.abs(v);
+  const l = Math.sqrt(u * u + v * v) - PZ_L;
+  const t = clamp(u * PZ_COS + v * PZ_SIN, 0, PZ_L), mx = u - PZ_COS * t, mz = v - PZ_SIN * t;
+  const m = Math.sqrt(mx * mx + mz * mz);
+  return Math.max(l, PZ_COS * v - PZ_SIN * u > 0 ? m : -m);
+}
+function pepDist(u, v) {
+  let d = 9;
+  for (let q = 0; q < PEPS.length; q += 2) {
+    const a = u - PEPS[q], b = v - PEPS[q + 1], e = Math.sqrt(a * a + b * b) - 0.25;
+    if (e < d) d = e;
+  }
+  return d;
+}
+function pizzaF(x, y, z) {
+  const u = x + PZ_L / 2, pie = sdPie(u, z), rho = Math.sqrt(u * u + z * z);
+  const slab = extrude(pie, Math.abs(y - 0.15) - 0.15, 0.05);
+  const cr = rho - (PZ_L - 0.25), cy = y - 0.27;
+  const crust = Math.max(Math.sqrt(cr * cr + cy * cy) - 0.24, pie);
+  const pep = Math.max(pepDist(u, z), Math.abs(y - 0.31) - 0.05);
+  return Math.min(smin(slab, crust, 0.06), pep);
+}
+function pizzaColor(x, y, z, depth, out) {
+  const u = x + PZ_L / 2, rho = Math.sqrt(u * u + z * z), pd = pepDist(u, z);
+  const n1 = noise3(x * 3.5, y * 3.5, z * 3.5), n2 = noise3(x * 9 + 4, y * 9, z * 9);
+  if (pd < 0 && y > 0.25) {                     // pepperoni
+    set3(out, pd > -0.05 ? [0.47, 0.08, 0.06] : [0.63, 0.13, 0.09]);
+    if (noise3(x * 15, y * 15, z * 15) > 0.7) mix3(out, out, [0.82, 0.38, 0.26], 0.7);
+    return out;
+  }
+  const crust = rho > PZ_L - 0.5;
+  if (crust) mix3(_i, [0.95, 0.86, 0.66], [0.86, 0.74, 0.52], n2);
+  else set3(_i, y < 0.19 ? [0.92, 0.80, 0.58] : y < 0.235 ? [0.72, 0.20, 0.10] : [0.97, 0.83, 0.42]);
+  if (crust) {
+    mix3(_s, [0.83, 0.59, 0.28], [0.56, 0.32, 0.12], smooth(0.4, 0.75, n1));
+    if (n2 > 0.8) mix3(_s, _s, [0.95, 0.88, 0.72], 0.5);                             // flour
+  } else if (y < 0.08) {
+    mix3(_s, [0.80, 0.63, 0.37], [0.60, 0.40, 0.19], smooth(0.55, 0.8, n1));         // underside of the base
+  } else if (y > 0.25) {
+    if (rho > PZ_L - 0.62) set3(_s, [0.70, 0.18, 0.08]);                             // sauce showing by the crust
+    else {
+      mix3(_s, [0.98, 0.81, 0.33], [0.93, 0.62, 0.20], n1);                          // melted cheese
+      mix3(_s, _s, [0.74, 0.41, 0.13], smooth(0.66, 0.8, n2));                       // browned spots
+      if (noise3(x * 13 + 5, 1.5, z * 13) > 0.82) set3(_s, [0.24, 0.44, 0.14]);      // herbs
+    }
+  } else set3(_s, _i);                                                               // cut sides show the layers
+  return mix3(out, _s, _i, smooth(0.03, 0.07, depth));
 }
 
 const MEAT_DEFS = [
-  { name: 'pizza', build: modelPizza, pos: [5.8, 0, 5.4], yaw: 2.3 },
-  { name: 'drumstick', build: modelDrumstick, pos: [-2.4, 0.7, 2.1], yaw: 0.25 },   // on the table
-  { name: 't-bone', build: modelTBone, pos: [-3.4, 0, 6.3], yaw: -0.4 },
-  { name: 'ribs', build: modelRibs, pos: [2.4, 0, -6.2], yaw: 0.15 },
+  { name: 'pizza', f: pizzaF, color: pizzaColor, size: [3.62, 0.56, 3.5], pos: [7.2, 0, 5.8], yaw: 2.3, rough: 0.7, coat: 0.1, top: true },
+  { name: 'drumstick', f: drumF, color: drumColor, size: [3.5, 1.4, 1.6], pos: [-2.4, 0.7, 2.1], yaw: 0.25, rough: 0.45, coat: 0.35 },   // on the table
+  { name: 't-bone', f: tboneF, color: tboneColor, size: [3.3, 0.56, 2.2], pos: [-3.3, 0, 5.9], yaw: -0.4, rough: 0.5, coat: 0.3, top: true },
+  { name: 'ribs', f: ribsF, color: ribsColor, size: [3.1, 0.56, 2.0], pos: [2.4, 0, -6.2], yaw: 0.15, rough: 0.35, coat: 0.7, top: true },
 ];
 
-const BLOCK_MAX = 512;
-const blockMesh = new THREE.InstancedMesh(
-  new THREE.BoxGeometry(1, 1, 1),
-  new THREE.MeshStandardMaterial({ roughness: 0.5, metalness: 0, envMapIntensity: 0.6 }), BLOCK_MAX);
-blockMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-blockMesh.setColorAt(0, new THREE.Color(1, 1, 1));
-blockMesh.castShadow = blockMesh.receiveShadow = true;
-blockMesh.frustumCulled = false;
-scene.add(blockMesh);
-const instM = new Uint8Array(BLOCK_MAX);        // which meat a block belongs to
-const instCell = new Int32Array(BLOCK_MAX);     // its cell in that meat's grid
-const instOff = new Float32Array(BLOCK_MAX);    // how far above its cell it is still drawn (falling)
-const instW = new Float32Array(BLOCK_MAX * 3);  // world position of its cell centre
-let blockCount = 0, blocksFalling = false;
+// ---- cutting a meat into pieces: marching cubes over a lattice SUB times finer than the bite grid
+const SUB = 5, HS = B / SUB, MAP_PPU = 110;      // MAP_PPU: texels per unit in a meat's top-down colour map
+const MC_CX = [0, 1, 1, 0, 0, 1, 1, 0], MC_CY = [0, 0, 1, 1, 0, 0, 1, 1], MC_CZ = [0, 0, 0, 0, 1, 1, 1, 1];
+const MC_EA = [0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3], MC_EB = [1, 2, 3, 0, 5, 6, 7, 4, 4, 5, 6, 7];
+const MC_FLIP = (() => {                        // which way does the table wind? test: only corner 0 inside
+  const mid = (e, C) => (C[MC_EA[e]] + C[MC_EB[e]]) / 2;
+  const [a, b, c] = [triTable[16], triTable[17], triTable[18]];
+  const ux = mid(b, MC_CX) - mid(a, MC_CX), uy = mid(b, MC_CY) - mid(a, MC_CY), uz = mid(b, MC_CZ) - mid(a, MC_CZ);
+  const vx = mid(c, MC_CX) - mid(a, MC_CX), vy = mid(c, MC_CY) - mid(a, MC_CY), vz = mid(c, MC_CZ) - mid(a, MC_CZ);
+  return (uy * vz - uz * vy) + (uz * vx - ux * vz) + (ux * vy - uy * vx) < 0;      // normal should point away from corner 0
+})();
+const srgbToLinear = (c) => c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+const meatMeshes = [];
 
-function writeBlock(n) {
-  const m = meats[instM[n]], idx = instCell[n];
-  const cx = idx % m.nx, t = (idx / m.nx) | 0, cz = t % m.nz, cy = (t / m.nz) | 0;
-  const lx = (cx + 0.5 - m.nx / 2) * B, ly = (cy + 0.5) * B, lz = (cz + 0.5 - m.nz / 2) * B;
-  const wx = m.x + m.c * lx + m.s * lz, wy = m.y + ly, wz = m.z - m.s * lx + m.c * lz;
-  instW[n * 3] = wx; instW[n * 3 + 1] = wy; instW[n * 3 + 2] = wz;
-  const a = blockMesh.instanceMatrix.array, o = n * 16, S = B * 0.96;
-  a[o] = m.c * S; a[o + 1] = 0; a[o + 2] = -m.s * S; a[o + 3] = 0;
-  a[o + 4] = 0; a[o + 5] = S; a[o + 6] = 0; a[o + 7] = 0;
-  a[o + 8] = m.s * S; a[o + 9] = 0; a[o + 10] = m.c * S; a[o + 11] = 0;
-  a[o + 12] = wx; a[o + 13] = wy + instOff[n]; a[o + 14] = wz; a[o + 15] = 1;
+function buildMeat(def, mi) {
+  const f = def.f, colorFn = def.color;
+  const nx = Math.ceil(def.size[0] / B), ny = Math.ceil(def.size[1] / B), nz = Math.ceil(def.size[2] / B);
+  const sx = nx * SUB, sy = ny * SUB, sz = nz * SUB, X0 = -nx * B / 2, Z0 = -nz * B / 2;
+  const cosY = Math.cos(def.yaw), sinY = Math.sin(def.yaw);
+  const nCells = nx * ny * nz, NDIM = [nx, ny, nz];
+  const cellOf = (x, y, z) => (y * nz + z) * nx + x;
+  const inGrid = (x, y, z) => x >= 0 && x < nx && y >= 0 && y < ny && z >= 0 && z < nz;
+  const lin3 = (out, o, rgb) => { out[o] = srgbToLinear(clamp(rgb[0], 0, 1)); out[o + 1] = srgbToLinear(clamp(rgb[1], 0, 1)); out[o + 2] = srgbToLinear(clamp(rgb[2], 0, 1)); };
+  const tmp = [0, 0, 0];
+
+  // ---- the solid sampled on a fine lattice (one layer of padding all round). Lattice planes fall exactly on
+  //      the bite grid, so the surface never has to be cut and the cut faces below match it to the last digit.
+  const gx = sx + 3, gy = sy + 3, gz = sz + 3;
+  const LX = (i) => X0 + (i - 1) * HS, LY = (j) => (j - 1) * HS, LZ = (k) => Z0 + (k - 1) * HS;
+  const G = new Float32Array(gx * gy * gz);
+  for (let j = 0; j < gy; j++) for (let k = 0; k < gz; k++) for (let i = 0; i < gx; i++) G[(j * gz + k) * gx + i] = f(LX(i), LY(j), LZ(k));
+
+  // ---- flat meats get their top painted from a map (grill marks, toppings: finer than the mesh can carry).
+  //      It is the colour function looked at straight from above; the strip of white rows at the end is
+  //      where every other triangle points its uv, so those keep their plain vertex colours.
+  let map = null, uS = 0, vS = 0, vWhite = 0;
+  if (def.top) {
+    const H = new Float32Array(gx * gz).fill(NaN);                // height of the top surface per lattice column
+    for (let k = 0; k < gz; k++) for (let i = 0; i < gx; i++) {
+      for (let j = gy - 2; j >= 0; j--) {
+        const v0 = G[(j * gz + k) * gx + i];
+        if (v0 < 0) { const v1 = G[((j + 1) * gz + k) * gx + i]; H[k * gx + i] = LY(j + (v1 > v0 ? clamp(v0 / (v0 - v1), 0, 1) : 0)); break; }
+      }
+    }
+    for (let pass = 0, todo = true; todo && pass < gx + gz; pass++) {   // spread heights out past the outline
+      todo = false;
+      const H0 = H.slice();
+      for (let k = 0; k < gz; k++) for (let i = 0; i < gx; i++) {
+        if (!Number.isNaN(H0[k * gx + i])) continue;
+        let s = 0, n = 0;
+        if (i > 0 && !Number.isNaN(H0[k * gx + i - 1])) { s += H0[k * gx + i - 1]; n++; }
+        if (i < gx - 1 && !Number.isNaN(H0[k * gx + i + 1])) { s += H0[k * gx + i + 1]; n++; }
+        if (k > 0 && !Number.isNaN(H0[(k - 1) * gx + i])) { s += H0[(k - 1) * gx + i]; n++; }
+        if (k < gz - 1 && !Number.isNaN(H0[(k + 1) * gx + i])) { s += H0[(k + 1) * gx + i]; n++; }
+        if (n) H[k * gx + i] = s / n; else todo = true;
+      }
+    }
+    const TW = Math.round((gx - 1) * HS * MAP_PPU), TH = Math.round((gz - 1) * HS * MAP_PPU), ROWS = TH + 16;
+    const px = new Uint8Array(TW * ROWS * 4).fill(255);
+    for (let ty = 0; ty < TH; ty++) for (let tx = 0; tx < TW; tx++) {
+      const li = (tx + 0.5) / TW * (gx - 1), lk = (ty + 0.5) / TH * (gz - 1);
+      const i0 = Math.min(Math.floor(li), gx - 2), k0 = Math.min(Math.floor(lk), gz - 2), fu = li - i0, fw = lk - k0;
+      const h0 = H[k0 * gx + i0] * (1 - fu) + H[k0 * gx + i0 + 1] * fu, h1 = H[(k0 + 1) * gx + i0] * (1 - fu) + H[(k0 + 1) * gx + i0 + 1] * fu;
+      colorFn(LX(li), h0 * (1 - fw) + h1 * fw, LZ(lk), 0, tmp);
+      const o = (ty * TW + tx) * 4;
+      px[o] = clamp(tmp[0], 0, 1) * 255; px[o + 1] = clamp(tmp[1], 0, 1) * 255; px[o + 2] = clamp(tmp[2], 0, 1) * 255;
+    }
+    map = new THREE.DataTexture(px, TW, ROWS, THREE.RGBAFormat);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.magFilter = THREE.LinearFilter; map.minFilter = THREE.LinearMipmapLinearFilter; map.generateMipmaps = true;
+    map.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    map.needsUpdate = true;
+    uS = 1 / ((gx - 1) * HS); vS = TH / ROWS / ((gz - 1) * HS); vWhite = (TH + 8) / ROWS;
+  }
+
+  // ---- which cells are pieces: those the meat fills enough of. Thin leftovers ride along with a neighbour.
+  const fill = new Float32Array(nCells), isOcc = new Uint8Array(nCells);
+  for (let cy = 0; cy < ny; cy++) for (let cz = 0; cz < nz; cz++) for (let cx = 0; cx < nx; cx++) {
+    let n = 0;
+    for (let j = 0; j < SUB; j++) for (let k = 0; k < SUB; k++) for (let i = 0; i < SUB; i++) {
+      if (f(X0 + (cx * SUB + i + 0.5) * HS, (cy * SUB + j + 0.5) * HS, Z0 + (cz * SUB + k + 0.5) * HS) < 0) n++;
+    }
+    const c = cellOf(cx, cy, cz);
+    fill[c] = n / (SUB * SUB * SUB);
+    if (fill[c] >= 0.3) isOcc[c] = 1;
+  }
+  // neighbours in the order a leftover looks for a piece to belong to: below, sideways, above, then diagonals
+  const NB = [[0, -1, 0], [-1, 0, 0], [1, 0, 0], [0, 0, -1], [0, 0, 1], [0, 1, 0]];
+  for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) for (let dx = -1; dx <= 1; dx++) {
+    if (Math.abs(dx) + Math.abs(dy) + Math.abs(dz) >= 2) NB.push([dx, dy, dz]);
+  }
+  NB.sort((a, b) => (Math.abs(a[0]) + Math.abs(a[1]) + Math.abs(a[2])) - (Math.abs(b[0]) + Math.abs(b[1]) + Math.abs(b[2])));
+  const occNeighbour = (cx, cy, cz) => {
+    for (const d of NB) { const x = cx + d[0], y = cy + d[1], z = cz + d[2]; if (inGrid(x, y, z) && isOcc[cellOf(x, y, z)]) return cellOf(x, y, z); }
+    return -1;
+  };
+  for (;;) {                                    // a thin part with no piece next to it gets a piece of its own
+    let best = -1, bestF = 0;
+    for (let cy = 0; cy < ny; cy++) for (let cz = 0; cz < nz; cz++) for (let cx = 0; cx < nx; cx++) {
+      const c = cellOf(cx, cy, cz);
+      if (!isOcc[c] && fill[c] > bestF && occNeighbour(cx, cy, cz) < 0) { best = c; bestF = fill[c]; }
+    }
+    if (best < 0) break;
+    isOcc[best] = 1;
+  }
+  const occ = new Int16Array(nCells);
+  let total = 0;
+  for (let c = 0; c < nCells; c++) if (isOcc[c]) occ[c] = ++total;
+  const owner = new Int32Array(nCells);         // the piece-cell each cell's material belongs to (-1: nobody)
+  for (let cy = 0; cy < ny; cy++) for (let cz = 0; cz < nz; cz++) for (let cx = 0; cx < nx; cx++) {
+    const c = cellOf(cx, cy, cz);
+    owner[c] = isOcc[c] ? c : occNeighbour(cx, cy, cz);
+  }
+
+  // ---- triangles are collected per cell (local coordinates); a vertex is [x,y,z, nx,ny,nz, r,g,b]
+  const cellTris = new Array(nCells).fill(null);
+  const pushTri = (c, a, b, d) => {
+    const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2], wx = d[0] - a[0], wy = d[1] - a[1], wz = d[2] - a[2];
+    const ax = uy * wz - uz * wy, ay = uz * wx - ux * wz, az = ux * wy - uy * wx;
+    if (ax * ax + ay * ay + az * az < 1e-16) return;
+    (cellTris[c] || (cellTris[c] = [])).push(a, b, d);
+  };
+
+  // ---- 1. the meat's own surface: one seamless marching-cubes pass; each lattice cube lies inside one cell
+  {
+    const val = new Float32Array(8), ev = new Array(12);
+    for (let b = 0; b < gy - 1; b++) for (let d = 0; d < gz - 1; d++) for (let a = 0; a < gx - 1; a++) {
+      let ci = 0;
+      for (let q = 0; q < 8; q++) {
+        val[q] = G[((b + MC_CY[q]) * gz + d + MC_CZ[q]) * gx + a + MC_CX[q]];
+        if (val[q] < 0) ci |= 1 << q;
+      }
+      if (ci === 0 || ci === 255) continue;
+      const c = cellOf(clamp(Math.floor((a - 1) / SUB), 0, nx - 1), clamp(Math.floor((b - 1) / SUB), 0, ny - 1), clamp(Math.floor((d - 1) / SUB), 0, nz - 1));
+      ev.fill(null);
+      for (let t = ci * 16; triTable[t] !== -1; t += 3) {
+        const es = [triTable[t], triTable[t + (MC_FLIP ? 2 : 1)], triTable[t + (MC_FLIP ? 1 : 2)]];
+        for (const e of es) {
+          if (ev[e]) continue;
+          const A = MC_EA[e], Bc = MC_EB[e], tt = val[A] / (val[A] - val[Bc]);
+          const X = LX(a + MC_CX[A] + tt * (MC_CX[Bc] - MC_CX[A]));
+          const Y = LY(b + MC_CY[A] + tt * (MC_CY[Bc] - MC_CY[A]));
+          const Z = LZ(d + MC_CZ[A] + tt * (MC_CZ[Bc] - MC_CZ[A]));
+          const g = 0.012;
+          const nxx = f(X + g, Y, Z) - f(X - g, Y, Z), nyy = f(X, Y + g, Z) - f(X, Y - g, Z), nzz = f(X, Y, Z + g) - f(X, Y, Z - g);
+          const nl = Math.sqrt(nxx * nxx + nyy * nyy + nzz * nzz) || 1;
+          colorFn(X, Y, Z, 0, tmp);
+          const v = [X, Y, Z, nxx / nl, nyy / nl, nzz / nl, 0, 0, 0];
+          lin3(v, 6, tmp);
+          ev[e] = v;
+        }
+        let va = ev[es[0]], vb = ev[es[1]], vc = ev[es[2]];
+        if (map && va[4] > 0.3 && vb[4] > 0.3 && vc[4] > 0.3) {
+          va = va.slice(); vb = vb.slice(); vc = vc.slice();
+          va[6] = va[7] = va[8] = va[9] = vb[6] = vb[7] = vb[8] = vb[9] = vc[6] = vc[7] = vc[8] = vc[9] = 1;
+        }
+        pushTri(c, va, vb, vc);
+      }
+    }
+  }
+
+  // ---- 2. cut faces: the cross-section of the meat on every grid face between two different pieces
+  {
+    const S1 = SUB + 1, pts = new Array(S1 * S1), ia = [0, 0, 0];
+    for (let axis = 0; axis < 3; axis++) {
+      const u = (axis + 1) % 3, w = (axis + 2) % 3;
+      const cc = [0, 0, 0];
+      for (cc[1] = 0; cc[1] < ny; cc[1]++) for (cc[2] = 0; cc[2] < nz; cc[2]++) for (cc[0] = 0; cc[0] < nx; cc[0]++) {
+        if (cc[axis] + 1 >= NDIM[axis]) continue;
+        const c = cellOf(cc[0], cc[1], cc[2]);
+        const dd = [cc[0], cc[1], cc[2]]; dd[axis]++;
+        const d = cellOf(dd[0], dd[1], dd[2]);
+        const oc = owner[c], od = owner[d];
+        if (oc === od || (oc < 0 && od < 0)) continue;
+        ia[axis] = (cc[axis] + 1) * SUB + 1;
+        let any = false;
+        for (let j = 0; j <= SUB; j++) for (let k = 0; k <= SUB; k++) {
+          ia[u] = cc[u] * SUB + 1 + j; ia[w] = cc[w] * SUB + 1 + k;
+          const fv = G[(ia[1] * gz + ia[2]) * gx + ia[0]];
+          const v = [LX(ia[0]), LY(ia[1]), LZ(ia[2]), 0, 0, 0, 0, 0, 0, fv];
+          if (fv < 0) { any = true; colorFn(v[0], v[1], v[2], -fv, tmp); lin3(v, 6, tmp); }
+          pts[j * S1 + k] = v;
+        }
+        if (!any) continue;
+        for (let j = 0; j < SUB; j++) for (let k = 0; k < SUB; k++) {
+          const q4 = [pts[j * S1 + k], pts[(j + 1) * S1 + k], pts[(j + 1) * S1 + k + 1], pts[j * S1 + k + 1]];
+          const poly = [];
+          for (let q = 0; q < 4; q++) {         // marching squares: walk the corners, keep the inside part
+            const a = q4[q], b = q4[(q + 1) % 4];
+            if (a[9] < 0) poly.push(a);
+            if ((a[9] < 0) !== (b[9] < 0)) {
+              const t = a[9] / (a[9] - b[9]);
+              const v = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, 0, 0, 0, 0, 0, 0];
+              colorFn(v[0], v[1], v[2], 0, tmp); lin3(v, 6, tmp);
+              poly.push(v);
+            }
+          }
+          if (poly.length < 3) continue;
+          // the walk goes u -> w, i.e. counter-clockwise seen from +axis
+          for (let q = 1; q < poly.length - 1; q++) {
+            if (oc >= 0) {                      // face of cell c, looking toward +axis
+              const t = [poly[0], poly[q], poly[q + 1]].map((v) => { const o = v.slice(0, 9); o[3 + axis] = 1; return o; });
+              pushTri(c, t[0], t[1], t[2]);
+            }
+            if (od >= 0) {                      // face of cell d, looking toward -axis
+              const t = [poly[0], poly[q + 1], poly[q]].map((v) => { const o = v.slice(0, 9); o[3 + axis] = -1; return o; });
+              pushTri(d, t[0], t[1], t[2]);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---- 3. assemble: each piece gets the triangles of its own cell and of the leftovers it owns
+  const radius = 0.5 * B * Math.hypot(nx, nz);
+  const m = {
+    name: def.name, f, x: def.pos[0], y: def.pos[1], z: def.pos[2], c: cosY, s: sinY, nx, ny, nz,
+    occ, occ0: occ.slice(), count: total, total, radius, falling: false,
+    minx: def.pos[0] - radius, maxx: def.pos[0] + radius, minz: def.pos[2] - radius, maxz: def.pos[2] + radius,
+    miny: def.pos[1], maxy: def.pos[1] + ny * B,
+    pShift: new Int16Array(total),              // how many cells a piece has dropped
+    pOff: new Float32Array(total),              // how far above its cell it is still drawn (falling)
+    pAlive: new Uint8Array(total).fill(1),
+    pW: new Float32Array(total * 3),            // world position of the centre of its cell
+    pColor: new Float32Array(total * 3),
+    pv0: new Int32Array(total), pvn: new Int32Array(total),
+  };
+  const owned = new Array(nCells).fill(null);
+  let nVerts = 0;
+  for (let c = 0; c < nCells; c++) if (owner[c] >= 0 && cellTris[c]) { (owned[owner[c]] || (owned[owner[c]] = [])).push(c); nVerts += cellTris[c].length; }
+  const pos = new Float32Array(nVerts * 3), nrm = new Float32Array(nVerts * 3), col = new Float32Array(nVerts * 3);
+  const uv = map ? new Float32Array(nVerts * 2) : null;
+  let vo = 0;
+  for (let cy = 0; cy < ny; cy++) for (let cz = 0; cz < nz; cz++) for (let cx = 0; cx < nx; cx++) {
+    const c = cellOf(cx, cy, cz);
+    if (!isOcc[c]) continue;
+    const p = occ[c] - 1;
+    m.pv0[p] = vo;
+    for (const q of (owned[c] || [])) {
+      for (const v of cellTris[q]) {
+        const o = vo * 3;
+        pos[o] = m.x + cosY * v[0] + sinY * v[2]; pos[o + 1] = m.y + v[1]; pos[o + 2] = m.z - sinY * v[0] + cosY * v[2];
+        nrm[o] = cosY * v[3] + sinY * v[5]; nrm[o + 1] = v[4]; nrm[o + 2] = -sinY * v[3] + cosY * v[5];
+        col[o] = v[6]; col[o + 1] = v[7]; col[o + 2] = v[8];
+        if (uv) {
+          if (v[9] === 1) { uv[vo * 2] = (v[0] - LX(0)) * uS; uv[vo * 2 + 1] = (v[2] - LZ(0)) * vS; }
+          else { uv[vo * 2] = 0.5; uv[vo * 2 + 1] = vWhite; }
+        }
+        vo++;
+      }
+    }
+    m.pvn[p] = vo - m.pv0[p];
+    const X = X0 + (cx + 0.5) * B, Y = (cy + 0.5) * B, Z = Z0 + (cz + 0.5) * B;
+    m.pW[p * 3] = m.x + cosY * X + sinY * Z; m.pW[p * 3 + 1] = m.y + Y; m.pW[p * 3 + 2] = m.z - sinY * X + cosY * Z;
+    colorFn(X, Y, Z, 0.2, tmp);
+    lin3(m.pColor, p * 3, tmp);
+  }
+  m.pW0 = m.pW.slice();
+  m.basePos = pos;
+  const geo = new THREE.BufferGeometry();
+  m.posAttr = new THREE.BufferAttribute(pos.slice(), 3).setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute('position', m.posAttr);
+  geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  if (uv) geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geo.computeBoundingSphere();
+  m.mesh = new THREE.Mesh(geo, new THREE.MeshPhysicalMaterial({
+    map, vertexColors: true, roughness: def.rough, metalness: 0, clearcoat: def.coat, clearcoatRoughness: 0.3, envMapIntensity: 0.6,
+  }));
+  m.mesh.castShadow = m.mesh.receiveShadow = true;
+  m.mesh.frustumCulled = false;
+  m.mesh.userData.meat = mi;
+  scene.add(m.mesh);
+  return m;
 }
 
 function buildMeats() {
-  meats.length = 0; blockCount = 0; eatMeat = -1;
-  MEAT_DEFS.forEach((def, mi) => {
-    const blocks = def.build();
-    let nx = 0, ny = 0, nz = 0;
-    for (const k of blocks) { nx = Math.max(nx, k.x + 1); ny = Math.max(ny, k.y + 1); nz = Math.max(nz, k.z + 1); }
-    const radius = 0.5 * B * Math.hypot(nx, nz);
-    const m = {
-      name: def.name, x: def.pos[0], y: def.pos[1], z: def.pos[2], c: Math.cos(def.yaw), s: Math.sin(def.yaw),
-      nx, ny, nz, occ: new Int16Array(nx * ny * nz), count: 0, total: blocks.length, radius,
-      minx: def.pos[0] - radius, maxx: def.pos[0] + radius, minz: def.pos[2] - radius, maxz: def.pos[2] + radius,
-      miny: def.pos[1], maxy: def.pos[1] + ny * B,
-    };
-    meats.push(m);
-    for (const k of blocks) {
-      const n = blockCount++, idx = (k.y * nz + k.z) * nx + k.x;
-      m.occ[idx] = n + 1; m.count++;
-      instM[n] = mi; instCell[n] = idx; instOff[n] = 0;
-      blockMesh.setColorAt(n, k.c);
-      writeBlock(n);
-    }
-  });
-  blockMesh.count = blockCount;
-  blockMesh.instanceMatrix.needsUpdate = true; blockMesh.instanceColor.needsUpdate = true;
-  blockMesh.computeBoundingSphere();
+  meats.length = 0; meatMeshes.length = 0; eatMeat = -1;
+  MEAT_DEFS.forEach((def, mi) => { const m = buildMeat(def, mi); meats.push(m); meatMeshes.push(m.mesh); });
+}
+
+function restockMeats() {                       // put every eaten piece back
+  eatMeat = -1;
+  for (const m of meats) {
+    m.occ.set(m.occ0); m.count = m.total; m.falling = false;
+    m.pShift.fill(0); m.pOff.fill(0); m.pAlive.fill(1); m.pW.set(m.pW0);
+    m.posAttr.array.set(m.basePos);
+    m.posAttr.clearUpdateRanges(); m.posAttr.needsUpdate = true;
+  }
 }
 
 const _c = new THREE.Color();
-function removeBlock(mi, idx) {
-  const m = meats[mi], n = m.occ[idx] - 1;
-  if (n < 0) return;
-  blockMesh.getColorAt(n, _c);
-  spawnCrumbs(instW[n * 3], instW[n * 3 + 1], instW[n * 3 + 2], _c);
-  m.occ[idx] = 0; m.count--;
-  // keep the instance list packed: the last block takes the freed slot
-  const last = --blockCount;
-  if (n !== last) {
-    instM[n] = instM[last]; instCell[n] = instCell[last]; instOff[n] = instOff[last];
-    meats[instM[n]].occ[instCell[n]] = n + 1;
-    blockMesh.getColorAt(last, _c); blockMesh.setColorAt(n, _c);
-    writeBlock(n);
-  }
+function removeBlock(mi, idx) {                 // one bite: take out the piece in this cell
+  const m = meats[mi], p = m.occ[idx] - 1;
+  if (p < 0) return;
+  spawnCrumbs(m.pW[p * 3], m.pW[p * 3 + 1], m.pW[p * 3 + 2], _c.setRGB(m.pColor[p * 3], m.pColor[p * 3 + 1], m.pColor[p * 3 + 2]));
+  m.occ[idx] = 0; m.count--; m.pAlive[p] = 0;
+  const v0 = m.pv0[p] * 3, vn = m.pvn[p] * 3;
+  m.posAttr.array.fill(0, v0, v0 + vn);         // collapse its triangles
+  m.posAttr.addUpdateRange(v0, vn); m.posAttr.needsUpdate = true;
   // everything stacked above the bite drops one cell
   const layer = m.nx * m.nz;
   for (let j = idx + layer; j < m.occ.length; j += layer) {
     const q = m.occ[j];
     if (!q) continue;
     m.occ[j] = 0; m.occ[j - layer] = q;
-    instCell[q - 1] = j - layer; instOff[q - 1] += B;
-    writeBlock(q - 1);
-    blocksFalling = true;
+    m.pShift[q - 1]++; m.pOff[q - 1] += B; m.pW[(q - 1) * 3 + 1] -= B;
+    m.falling = true;
   }
-  blockMesh.count = blockCount;
-  blockMesh.instanceMatrix.needsUpdate = true; blockMesh.instanceColor.needsUpdate = true;
 }
 
-function updateBlocks(dt) {
-  if (!blocksFalling) return;
-  blocksFalling = false;
-  for (let n = 0; n < blockCount; n++) {
-    if (instOff[n] <= 0) continue;
-    instOff[n] = Math.max(0, instOff[n] - dt * 2.4);
-    blockMesh.instanceMatrix.array[n * 16 + 13] = instW[n * 3 + 1] + instOff[n];
-    if (instOff[n] > 0) blocksFalling = true;
+function updateBlocks(dt) {                     // animate pieces that are dropping into a bite
+  for (const m of meats) {
+    if (!m.falling) continue;
+    m.falling = false;
+    const a = m.posAttr.array, base = m.basePos;
+    for (let p = 0; p < m.total; p++) {
+      if (!m.pAlive[p] || m.pOff[p] <= 0) continue;
+      const off = Math.max(0, m.pOff[p] - dt * 2.4);
+      m.pOff[p] = off;
+      if (off > 0) m.falling = true;
+      const dy = off - m.pShift[p] * B, v0 = m.pv0[p], v1 = v0 + m.pvn[p];
+      for (let v = v0; v < v1; v++) a[v * 3 + 1] = base[v * 3 + 1] + dy;
+      m.posAttr.addUpdateRange(v0 * 3, (v1 - v0) * 3);
+    }
+    m.posAttr.needsUpdate = true;
   }
-  blockMesh.instanceMatrix.needsUpdate = true;
 }
 
 /* ---- crumbs thrown off by a bite */
@@ -1020,8 +1411,6 @@ crumbMesh.instanceMatrix.array.fill(0);
    ========================================================================== */
 const RS = 10;                                   // radial segments
 const RV = R * 1.06;
-const RINGS_MAX = 2 * NMAX + 4;
-const SKIN_MAX_V = MAX_WORMS * RINGS_MAX * RS;
 const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 const band = (u, a, b, w) => smooth(a, a + w, u) * (1 - smooth(b - w, b, u));
 
@@ -1033,8 +1422,10 @@ function radiusAt(s, bodyLen) {                  // rounded head, saddle band, t
   return RV * f * (1 + 0.1 * band(s, 0.42, 0.9, 0.09));
 }
 const profCache = [];
+let bigProfile = null;                           // the first worm can be any length: keep only its latest layout
 function getProfile(len) {                       // ring layout for a worm of `len` balls
-  if (profCache[len]) return profCache[len];
+  if (len < 128) { if (profCache[len]) return profCache[len]; }
+  else if (bigProfile && bigProfile.len === len) return bigProfile;
   const bodyLen = (len - 1) * LINK;
   const sv = [-R, -0.78 * R, -0.45 * R];
   for (let j = 0; j <= (len - 1) * 2; j++) sv.push(j * LINK / 2);
@@ -1046,16 +1437,15 @@ function getProfile(len) {                       // ring layout for a worm of `l
     slope[k] = Math.max(-2.5, Math.min(2.5, (radiusAt(s[k] + 0.004, bodyLen) - radiusAt(s[k] - 0.004, bodyLen)) / 0.008));
     mask[k] = smooth(0.1, 0.45, s[k]) * (1 - smooth(bodyLen - 0.45, bodyLen - 0.1, s[k]));
   }
-  return (profCache[len] = { M, s, r, slope, mask, bodyLen });
+  const prof = { len, M, s, r, slope, mask, bodyLen };
+  if (len < 128) profCache[len] = prof; else bigProfile = prof;
+  return prof;
 }
 const cosT = new Float32Array(RS), sinT = new Float32Array(RS);
 for (let j = 0; j < RS; j++) { cosT[j] = Math.cos(j / RS * Math.PI * 2); sinT[j] = Math.sin(j / RS * Math.PI * 2); }
 
-const skinPos = new Float32Array(SKIN_MAX_V * 3);
-const skinNrm = new Float32Array(SKIN_MAX_V * 3);
-const skinCol = new Float32Array(SKIN_MAX_V * 3);
-const skinUv = new Float32Array(SKIN_MAX_V * 2);
-const skinIdx = new Uint32Array(MAX_WORMS * (RINGS_MAX - 1) * RS * 6);
+let skinPos, skinNrm, skinCol, skinUv, skinIdx, skinCap = 0;      // buffers grow with the swarm
+let skinPosAttr, skinNrmAttr, skinColAttr, skinUvAttr, skinIdxAttr;
 const wVOff = new Int32Array(MAX_WORMS);
 let skinVerts = 0;
 
@@ -1077,16 +1467,23 @@ function makeStripeTexture(srgb) {
   return t;
 }
 const skinGeo = new THREE.BufferGeometry();
-const skinPosAttr = new THREE.BufferAttribute(skinPos, 3).setUsage(THREE.DynamicDrawUsage);
-const skinNrmAttr = new THREE.BufferAttribute(skinNrm, 3).setUsage(THREE.DynamicDrawUsage);
-const skinColAttr = new THREE.BufferAttribute(skinCol, 3).setUsage(THREE.DynamicDrawUsage);
-const skinUvAttr = new THREE.BufferAttribute(skinUv, 2).setUsage(THREE.DynamicDrawUsage);
-const skinIdxAttr = new THREE.BufferAttribute(skinIdx, 1).setUsage(THREE.DynamicDrawUsage);
-skinGeo.setAttribute('position', skinPosAttr);
-skinGeo.setAttribute('normal', skinNrmAttr);
-skinGeo.setAttribute('color', skinColAttr);
-skinGeo.setAttribute('uv', skinUvAttr);
-skinGeo.setIndex(skinIdxAttr);
+function allocSkin(verts) {
+  skinGeo.dispose();
+  skinCap = verts;
+  skinPos = new Float32Array(verts * 3); skinNrm = new Float32Array(verts * 3); skinCol = new Float32Array(verts * 3);
+  skinUv = new Float32Array(verts * 2); skinIdx = new Uint32Array(verts * 6);
+  skinPosAttr = new THREE.BufferAttribute(skinPos, 3).setUsage(THREE.DynamicDrawUsage);
+  skinNrmAttr = new THREE.BufferAttribute(skinNrm, 3).setUsage(THREE.DynamicDrawUsage);
+  skinColAttr = new THREE.BufferAttribute(skinCol, 3).setUsage(THREE.DynamicDrawUsage);
+  skinUvAttr = new THREE.BufferAttribute(skinUv, 2).setUsage(THREE.DynamicDrawUsage);
+  skinIdxAttr = new THREE.BufferAttribute(skinIdx, 1).setUsage(THREE.DynamicDrawUsage);
+  skinGeo.setAttribute('position', skinPosAttr);
+  skinGeo.setAttribute('normal', skinNrmAttr);
+  skinGeo.setAttribute('color', skinColAttr);
+  skinGeo.setAttribute('uv', skinUvAttr);
+  skinGeo.setIndex(skinIdxAttr);
+}
+allocSkin(40000);
 const skinMat = new THREE.MeshPhysicalMaterial({
   vertexColors: true, map: makeStripeTexture(true), bumpMap: makeStripeTexture(false), bumpScale: 0.45,
   roughness: 0.34, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.16,
@@ -1103,6 +1500,9 @@ function upload(attr, count) {                   // only send the part of a buff
 
 function rebuildSkinLayout() {
   const base = new THREE.Color(), clit = new THREE.Color().setHSL(0.01, 0.6, 0.2), tip = new THREE.Color().setHSL(0.98, 0.65, 0.17), c = new THREE.Color();
+  let need = 0;
+  for (let w = 0; w < nw; w++) need += (2 * wLen[w] + 4) * RS;
+  if (need > skinCap) allocSkin(Math.ceil(need * 1.3));
   let v = 0, ii = 0;
   for (let w = 0; w < nw; w++) {
     const p = getProfile(wLen[w]), M = p.M;
@@ -1132,12 +1532,13 @@ function rebuildSkinLayout() {
   skinDirty = false;
 }
 
-const rc = new Float32Array(RINGS_MAX * 3);
+let rc = new Float32Array(600);
 function updateSkin() {
   if (skinDirty) rebuildSkinLayout();
   for (let w = 0; w < nw; w++) {
     const len = wLen[w], p = getProfile(len), M = p.M, ringS = p.s, bodyLen = p.bodyLen;
-    const b = w * NMAX, e = b + len - 1, tail = 3 + (len - 1) * 2;   // tail: ring index of the last ball
+    if (rc.length < M * 3) rc = new Float32Array(M * 6);
+    const b = wStart[w], e = b + len - 1, tail = 3 + (len - 1) * 2;   // tail: ring index of the last ball
     // ---- ring centres: nose cap, Catmull-Rom through the balls, tail cap
     let hx = px[b] - px[b + 1], hy = py[b] - py[b + 1], hz = pz[b] - pz[b + 1];
     let l = Math.sqrt(hx * hx + hy * hy + hz * hz) || 1; hx /= l; hy /= l; hz /= l;
@@ -1207,28 +1608,32 @@ function updateSkin() {
 /* ============================================================================
    DEBUG VIEWS: ball chain, and the voxel collision pattern of every worm
    ========================================================================== */
-const ballMesh = new THREE.InstancedMesh(
-  new THREE.SphereGeometry(R * 0.8, 14, 10),
-  new THREE.MeshStandardMaterial({ color: 0x3fd9c0, roughness: 0.5, emissive: 0x0d4a41 }), MAX_BALLS);
-ballMesh.frustumCulled = false; ballMesh.visible = false;
-{
-  const a = ballMesh.instanceMatrix.array;
-  for (let i = 0; i < MAX_BALLS; i++) { a[i * 16] = a[i * 16 + 5] = a[i * 16 + 10] = a[i * 16 + 15] = 1; }
+let ballMesh = null, lineMesh = null, lineGeo = null, linePos = null, skeletonOn = false;
+const ballGeo = new THREE.SphereGeometry(R * 0.8, 14, 10);
+const ballMat = new THREE.MeshStandardMaterial({ color: 0x3fd9c0, roughness: 0.5, emissive: 0x0d4a41 });
+const lineMat = new THREE.LineBasicMaterial({ color: 0xffffff });
+function makeSkeletonMeshes() {                  // sized to the ball arrays; remade when those grow
+  if (ballMesh) { scene.remove(ballMesh, lineMesh); ballMesh.dispose(); lineGeo.dispose(); }
+  ballMesh = new THREE.InstancedMesh(ballGeo, ballMat, CAP);
   ballMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  const a = ballMesh.instanceMatrix.array;
+  for (let i = 0; i < CAP; i++) { a[i * 16] = a[i * 16 + 5] = a[i * 16 + 10] = a[i * 16 + 15] = 1; }
+  linePos = new Float32Array(CAP * 6);
+  lineGeo = new THREE.BufferGeometry();
+  lineGeo.setAttribute('position', new THREE.BufferAttribute(linePos, 3).setUsage(THREE.DynamicDrawUsage));
+  lineMesh = new THREE.LineSegments(lineGeo, lineMat);
+  ballMesh.frustumCulled = lineMesh.frustumCulled = false;
+  ballMesh.visible = lineMesh.visible = skeletonOn;
+  scene.add(ballMesh, lineMesh);
 }
-scene.add(ballMesh);
-const linePos = new Float32Array(MAX_WORMS * (NMAX - 1) * 6);
-const lineGeo = new THREE.BufferGeometry();
-lineGeo.setAttribute('position', new THREE.BufferAttribute(linePos, 3).setUsage(THREE.DynamicDrawUsage));
-const lineMesh = new THREE.LineSegments(lineGeo, new THREE.LineBasicMaterial({ color: 0xffffff }));
-lineMesh.frustumCulled = false; lineMesh.visible = false;
-scene.add(lineMesh);
+makeSkeletonMeshes();
+onResize = makeSkeletonMeshes;
 
 function updateSkeleton() {
   const a = ballMesh.instanceMatrix.array;
   let n = 0, o = 0;
   for (let w = 0; w < nw; w++) {
-    for (let i = w * NMAX, e = i + wLen[w]; i < e; i++) {
+    for (let i = wStart[w], e = i + wLen[w]; i < e; i++) {
       const q = n * 16; a[q + 12] = px[i]; a[q + 13] = py[i]; a[q + 14] = pz[i]; n++;
       if (i < e - 1) {
         linePos[o++] = px[i]; linePos[o++] = py[i]; linePos[o++] = pz[i];
@@ -1270,7 +1675,7 @@ function updateVoxels() {
   let n = 0;
   for (let w = 0; w < nw; w++) {
     voxMap.clear();
-    for (let i = w * NMAX, e = i + wLen[w]; i < e; i++) {
+    for (let i = wStart[w], e = i + wLen[w]; i < e; i++) {
       const ix = Math.floor(px[i] * INV_VOX) + 512, iy = Math.floor(py[i] * INV_VOX) + 512, iz = Math.floor(pz[i] * INV_VOX) + 512;
       for (let dz = -1; dz <= 1; dz++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
         const key = (ix + dx) + (iy + dy) * 1024 + (iz + dz) * 1048576;
@@ -1345,9 +1750,9 @@ renderer.domElement.addEventListener('pointerup', (e) => {
   if (moved > 5) return;                         // that was an orbit drag, not a click
   ndc.set(e.clientX / window.innerWidth * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
-  const hit = raycaster.intersectObjects([...clickable, blockMesh], false)[0];
+  const hit = raycaster.intersectObjects([...clickable, ...meatMeshes], false)[0];
   if (!hit) return;
-  if (hit.object === blockMesh) { feedSwarm(instM[hit.instanceId]); return; }
+  if (hit.object.userData.meat !== undefined) { feedSwarm(hit.object.userData.meat); return; }
   nrm.copy(hit.face.normal).transformDirection(hit.object.matrixWorld);
   setTarget(hit.point, nrm);
 });
@@ -1355,30 +1760,29 @@ renderer.domElement.addEventListener('pointerup', (e) => {
 const $ = (id) => document.getElementById(id);
 let paused = false;
 function setSkeleton(on) {
-  $('skel').checked = on;
+  skeletonOn = on;
   ballMesh.visible = lineMesh.visible = on;
   skinMat.transparent = on; skinMat.opacity = on ? 0.3 : 1; skinMat.depthWrite = !on;
   skin.castShadow = !on;
   skinMat.needsUpdate = true;
 }
-function setVoxels(on) { $('vox').checked = on; voxMesh.visible = on; }
+function setVoxels(on) { voxMesh.visible = on; }
 function setPaused(on) { $('pause').checked = paused = on; }
 function restock() {
   const where = target.clone();
-  buildMeats();
+  restockMeats();
   setTarget(where, new THREE.Vector3(0, 1, 0));
 }
 $('count').addEventListener('input', (e) => { $('countOut').value = e.target.value; setCount(+e.target.value, false); });
 $('speed').addEventListener('input', (e) => { P.speed = +e.target.value; $('speedOut').value = P.speed.toFixed(1); });
-$('skel').addEventListener('change', (e) => setSkeleton(e.target.checked));
-$('vox').addEventListener('change', (e) => setVoxels(e.target.checked));
 $('pause').addEventListener('change', (e) => setPaused(e.target.checked));
 $('reset').addEventListener('click', () => setCount(nw, true));
 $('restock').addEventListener('click', restock);
 window.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' && e.target.type !== 'range' && e.target.type !== 'checkbox') return;
-  if (e.code === 'KeyB') setSkeleton(!ballMesh.visible);
-  else if (e.code === 'KeyV') setVoxels(!voxMesh.visible);
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code === 'KeyS') setSkeleton(!skeletonOn);          // S: the ball chain inside every worm
+  else if (e.code === 'KeyC') setVoxels(!voxMesh.visible);  // C: the collision voxels around every worm
   else if (e.code === 'KeyR') setCount(nw, true);
   else if (e.code === 'KeyM') restock();
   else if (e.code === 'Space') { e.preventDefault(); setPaused(!paused); }
@@ -1391,7 +1795,9 @@ window.addEventListener('resize', () => {
 /* ============================================================================
    MAIN LOOP
    ========================================================================== */
+const _tMeat = performance.now();
 buildMeats();
+const meatBuildMs = Math.round(performance.now() - _tMeat);
 setTarget(target.clone(), new THREE.Vector3(0, 1, 0));
 setCount(+$('count').value, true);
 
@@ -1433,8 +1839,8 @@ function frame(now) {
   renderer.render(scene, camera);
 }
 window.__wormsReady = true;
-window.sim = { P, step, target, meats, setCount, setTarget, feedSwarm,
-  state: () => ({ nw, nb, eatMeat, blockCount, statBites, px, py, pz, wLen, wState, wTimer }) };
+window.sim = { meatBuildMs, P, step, target, meats, camera, controls, setCount, setTarget, feedSwarm,
+  state: () => ({ nw, nb, CAP, eatMeat, statBites, px, py, pz, wStart, wLen, wState, wTimer }) };
 requestAnimationFrame(frame);
 </script>
 </body>
